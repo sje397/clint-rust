@@ -30,14 +30,15 @@ History
   than adding a duplicate; a pinned entry stays pinned when it is re-copied.
 - Empty text is ignored. Entries over `max_entry_bytes` (default 1 MiB) are
   refused with a notice instead of being truncated.
-- Bounded to `max_entries` (default 200), evicting the oldest unpinned entry.
+- Bounded to `max_entries` (default 100), evicting the oldest unpinned entry.
 - Written to `history.json` atomically (temp file, fsync, rename), mode 0600.
 
 Panel
-- Opens at the cursor on the hotkey or a tray click.
-- Type to filter; Up/Down move; Enter or a click copies the entry, closes the
-  panel and pastes it into whatever had focus; Esc or Cmd+W hides it.
-- Digits 1-9 copy the n-th visible entry directly.
+- Opens centred on the screen the pointer is on, on the hotkey or a tray click.
+- Type to filter; Up/Down move the highlight, Enter takes it — the entry is
+  copied, the panel closes, and it is pasted into whatever had focus. A click
+  on a row does the same. Esc or Cmd+W hides it. The arrows and Enter work
+  while the filter box has focus, so typing and then choosing is one motion.
 - Pinning, deleting a single entry, and clearing all unpinned entries.
 - Red button and Cmd+W mean hide, not quit.
 
@@ -82,9 +83,18 @@ you copy. Bind it to a network you control.
 
 ## Build
 
-    cargo build --release      # -> target/release/clint
-    cargo test                 # 84 tests, no GUI required
+    ./scripts/build.sh         # build, sign, restart the menu-bar app
+    ./scripts/build.sh --no-restart
+    cargo test                 # 98 tests, no GUI required
     cargo clippy --all-targets -- -D warnings
+
+Do not use `cargo build --release` on its own for a build you intend to run.
+The binary has to be signed with the `clint-dev` identity or paste-back will
+stop working after the next rebuild, silently: macOS stores an Accessibility
+grant as a requirement over the binary's code, and an unsigned (ad-hoc) binary
+gets a new cdhash on every build, so the grant stops matching while the switch
+in System Settings still reads as on. `./scripts/setup-signing.sh` creates that
+identity once, in its own keychain.
 
 macOS only (the pasteboard, hotkey and event-posting layers are all
 platform code behind `src/macos.rs`).

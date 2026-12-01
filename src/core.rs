@@ -103,7 +103,7 @@ pub enum Origin {
     Remote,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observe {
     /// The clipboard holds no text.
     NoText,
@@ -253,7 +253,7 @@ impl Core {
             self.stats.refused += 1;
             return Observe::Refused;
         }
-        match self.history.touch(text) {
+        let outcome = match self.history.touch(text) {
             Touch::Ignored => Observe::Refused,
             Touch::SameAsTop => {
                 self.mark_dirty();
@@ -266,7 +266,27 @@ impl Core {
                 }
                 Observe::Inserted
             }
+        };
+        // Length and position only: the log says the capture path ran, and
+        // never what was copied.
+        if outcome != Observe::Refused {
+            crate::logln!(
+                "history: {} from {} · {} chars · {} entries",
+                if outcome == Observe::Inserted {
+                    "recorded"
+                } else {
+                    "reordered"
+                },
+                if origin == Origin::Local {
+                    "local"
+                } else {
+                    "peer"
+                },
+                text.len(),
+                self.history.len()
+            );
         }
+        outcome
     }
 
     fn broadcast(&self, text: &str) {

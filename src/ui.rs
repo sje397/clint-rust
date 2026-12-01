@@ -22,6 +22,51 @@ const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
 const ROW_HEIGHT: f32 = 22.0;
 const SIDE_BUTTON: f32 = 18.0;
 
+/// The keys this window acts on, read and consumed from the frame's input.
+///
+/// Read from `App::logic`, which eframe runs *before* `App::ui` in the same
+/// pass (see the `eframe::App` docs). That ordering is load-bearing: the
+/// filter box has keyboard focus, and a focused text field takes the arrow
+/// keys for its own cursor, so if these were consumed while drawing, Up and
+/// Down would never reach the list. Consuming the events first means the text
+/// field simply never sees them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Keys {
+    down: bool,
+    up: bool,
+    enter: bool,
+    escape: bool,
+    delete: bool,
+    pin: bool,
+    quit: bool,
+}
+
+impl Keys {
+    fn take(ctx: &egui::Context) -> Self {
+        use egui::{Key, Modifiers};
+        ctx.input_mut(|i| Self {
+            down: i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            up: i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            enter: i.consume_key(Modifiers::NONE, Key::Enter),
+            escape: i.consume_key(Modifiers::NONE, Key::Escape),
+            delete: i.consume_key(Modifiers::COMMAND, Key::Backspace)
+                || i.consume_key(Modifiers::COMMAND, Key::Delete),
+            pin: i.consume_key(Modifiers::COMMAND, Key::P),
+            quit: i.consume_key(Modifiers::COMMAND, Key::Q),
+        })
+    }
+}
+
+/// Keep the highlight inside the rows that are actually on screen. `count` is
+/// the number of visible rows, which the filter changes as it is typed.
+fn clamp_selection(selected: usize, count: usize) -> usize {
+    if count == 0 {
+        0
+    } else {
+        selected.min(count - 1)
+    }
+}
+
 pub struct Ui {
     core: Arc<Mutex<Core>>,
     sync_state: Arc<Mutex<SyncState>>,
@@ -138,34 +183,77 @@ impl Ui {
 
     fn show(&mut self, ctx: &egui::Context) {
         // Capture who was in front BEFORE we take focus, because that is the
-        // app a chosen entry should be pasted into.
+        // app a chosen entry should be pasted into, and the app focus has to
+        // go back to afterwards.
         let me = std::process::id() as i32;
-        if let Some(front) = macos::frontmost_app() {
-            if front.pid != me {
+        let captured = match macos::frontmost_app() {
+            Some(front) if front.pid != me => {
                 self.previous = Some(front);
+                true
             }
-        }
+            // Already in front: a tray click while the window is up, or a
+            // previous dismissal whose focus return did not land. Keep the
+            // target we recorded earlier rather than overwriting it with us.
+            _ => false,
+        };
         self.filter.clear();
         self.selected = 0;
         self.scroll_to = Some(0);
         self.focus_filter = true;
         self.ax_trusted = macos::ax_trusted();
         self.shown = true;
+        // Logged because the panel is otherwise invisible to every instrument
+        // outside this process: nothing can tell whether the hotkey fired, and
+        // a global hotkey that silently does nothing looks exactly like one
+        // that was never pressed.
+        let entries = self.core.lock().map(|c| c.history.len()).unwrap_or(0);
+        // The target is logged with the show, because it is the one fact that
+        // decides where a paste goes and nothing outside this process can
+        // otherwise see it.
+        match (&self.previous, captured) {
+            (Some(t), true) => crate::logln!(
+                "ui: shown · {entries} entries · target '{}' (pid {})",
+                t.name,
+                t.pid
+            ),
+            (Some(t), false) => crate::logln!(
+                "ui: shown · {entries} entries · target '{}' (pid {}, kept from earlier)",
+                t.name,
+                t.pid
+            ),
+            (None, _) => {
+                crate::logln!("ui: shown · {entries} entries · no target application")
+            }
+        }
+        // Whether a paste is even possible, said at the moment it matters.
+        // The startup warning goes stale the moment permission is granted.
+        crate::logln!(
+            "ui: auto-paste {}",
+            if self.ax_trusted {
+                "permitted"
+            } else {
+                "blocked (no Accessibility grant)"
+            }
+        );
 
-        if self.config.show_at_cursor {
-            if let (Some((mx, my)), Some((sw, sh))) =
-                (macos::mouse_position(), macos::screen_size())
-            {
-                let w = self.config.window_width as f64;
-                let h = self.config.window_height as f64;
-                // Put the pointer a little inside the window, then keep the
-                // window fully on the screen.
-                let x = (mx - 60.0).clamp(0.0, (sw - w).max(0.0));
-                let y = (my - 28.0).clamp(0.0, (sh - h).max(0.0));
+        // Centred on the screen the pointer is on, every time it is shown.
+        // Not "wherever it was last time": a panel that reappears at a stale
+        // position, or on a display that is no longer attached, reads as a
+        // bug in the app rather than as remembered state.
+        let w = self.config.window_width as f64;
+        let h = self.config.window_height as f64;
+        match macos::centered_position(w, h) {
+            Some((x, y)) => {
+                // Logged because "the window is not where I expect" is
+                // otherwise unanswerable from outside: this is the position
+                // clint asked for, which separates a wrong calculation from
+                // the window server putting it somewhere else.
+                crate::logln!("ui: centred at ({x:.0}, {y:.0}) for {w:.0}x{h:.0}");
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                     x as f32, y as f32,
                 )));
             }
+            None => crate::logln!("ui: no screen to centre on, leaving the window where it is"),
         }
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -175,9 +263,37 @@ impl Ui {
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
+        if self.shown {
+            crate::logln!("ui: hidden");
+        }
         self.shown = false;
         self.flush();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Hide, and hand the keyboard back to where the user came from.
+    ///
+    /// Showing the panel has to take key focus — the filter box needs
+    /// keystrokes — so focus has to be handed back explicitly on the way out.
+    /// Ordering a window out does not do it: this is a menu-bar accessory app
+    /// and macOS leaves the activation with us, so without this the window
+    /// closes onto a front application that owns no windows and the next
+    /// keystroke goes nowhere. That is the "the window steals the focus"
+    /// symptom, and it happens whether or not anything is pasted.
+    fn restore_focus(&self) {
+        let Some(target) = self.previous.clone() else {
+            crate::logln!("focus: no previous application recorded, nothing to return to");
+            return;
+        };
+        // Off the UI thread: returning focus has to wait for another process
+        // to react, and the frame loop must keep running.
+        std::thread::spawn(move || macos::give_focus_back(&target));
+    }
+
+    /// Dismissed without choosing: window down, focus back where it was.
+    fn dismiss(&mut self, ctx: &egui::Context) {
+        self.hide(ctx);
+        self.restore_focus();
     }
 
     fn flush(&mut self) {
@@ -196,22 +312,34 @@ impl Ui {
         }
         self.hide(ctx);
         if !self.config.paste_on_select {
+            self.restore_focus();
             return;
         }
         if !self.ax_trusted {
+            // Logged rather than only noticed: the notice lives in a window
+            // that is already hidden, so on its own it tells nobody anything.
+            crate::logln!("paste: Accessibility not granted — entry copied, focus returned");
+            // They just asked for a paste, so this is the one moment the
+            // system dialog is not an interruption. It is also the only route
+            // that enrols clint in the Accessibility list at all.
+            macos::ax_trusted_prompt();
             self.notice_shown = Some((
                 "Copied, but auto-paste needs Accessibility permission".to_string(),
                 Instant::now(),
             ));
+            self.restore_focus();
             return;
         }
         match self.previous.clone() {
             Some(target) => {
-                // On its own thread: it sleeps to let the activation settle,
-                // and this thread has to keep running.
+                // On its own thread: it waits for the activation to land, and
+                // this thread has to keep running.
                 std::thread::spawn(move || macos::paste_into(&target));
             }
-            None => crate::logln!("ui: no previous application recorded, not auto-pasting"),
+            None => {
+                crate::logln!("ui: no previous application recorded, not auto-pasting");
+                self.restore_focus();
+            }
         }
     }
 
@@ -223,53 +351,47 @@ impl Ui {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        use egui::{Key, Modifiers};
-        let (down, up, enter, escape, delete, pin, quit) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-                i.consume_key(Modifiers::COMMAND, Key::Backspace)
-                    || i.consume_key(Modifiers::COMMAND, Key::Delete),
-                i.consume_key(Modifiers::COMMAND, Key::P),
-                i.consume_key(Modifiers::COMMAND, Key::Q),
-            )
-        });
+        let keys = Keys::take(ctx);
 
         let count = self.rows().len();
-        if down && count > 0 {
-            self.selected = (self.selected + 1).min(count - 1);
+        // A filter that shrinks the list, or an eviction that removes the
+        // highlighted row, can leave the index past the end. Clamping here
+        // rather than only after a keypress means the highlight is always on
+        // a visible row and Enter always has something to act on.
+        self.selected = clamp_selection(self.selected, count);
+
+        if keys.down {
+            self.selected = clamp_selection(self.selected.saturating_add(1), count);
             self.scroll_to = Some(self.selected);
         }
-        if up {
-            self.selected = self.selected.saturating_sub(1);
+        if keys.up {
+            self.selected = clamp_selection(self.selected.saturating_sub(1), count);
             self.scroll_to = Some(self.selected);
         }
-        if enter {
+        if keys.enter {
             if let Some(index) = self.rows().get(self.selected).map(|r| r.index) {
                 self.choose(ctx, index);
             }
         }
-        if escape {
-            self.hide(ctx);
+        if keys.escape {
+            self.dismiss(ctx);
         }
-        if delete {
+        if keys.delete {
             if let Some(row) = self.rows().get(self.selected).cloned() {
                 if let Ok(mut core) = self.core.lock() {
                     core.remove(row.index);
                 }
-                self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+                self.selected = clamp_selection(self.selected, self.rows().len());
             }
         }
-        if pin {
+        if keys.pin {
             if let Some(row) = self.rows().get(self.selected).cloned() {
                 if let Ok(mut core) = self.core.lock() {
                     core.set_pin(row.index, !row.pinned);
                 }
             }
         }
-        if quit {
+        if keys.quit {
             self.quit(ctx);
         }
     }
@@ -281,11 +403,13 @@ impl Ui {
                 ..
             } = event
             {
+                crate::logln!("ui: tray click");
                 self.show(ctx);
             }
         }
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.id() == self.hotkey_id && event.state() == HotKeyState::Pressed {
+                crate::logln!("ui: hotkey pressed");
                 self.show(ctx);
             }
         }
@@ -415,7 +539,13 @@ impl Ui {
                                 .size(11.0)
                                 .color(warning),
                         );
-                        if ui.small_button("Open settings").clicked() {
+                        if ui.small_button("Grant…").clicked() {
+                            // The prompt is what puts clint in the list; the
+                            // pane on its own is a list clint is not in, so
+                            // opening only that leaves the advice unfollowable.
+                            // Both, because the dialog can be suppressed after
+                            // a past refusal, and the pane is the fallback.
+                            macos::ax_trusted_prompt();
                             macos::open_accessibility_settings();
                         }
                     });
@@ -547,7 +677,7 @@ impl eframe::App for Ui {
             } else {
                 // The red button and Cmd+W mean "hide", not "quit".
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide(ctx);
+                self.dismiss(ctx);
             }
         }
 
@@ -604,6 +734,110 @@ pub fn preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list is the only way to choose: Up/Down move, Enter takes.
+    fn keys_for(events: Vec<egui::Event>) -> Keys {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut keys = Keys::default();
+        let _ = ctx.run_ui(input, |ui| keys = Keys::take(ui.ctx()));
+        keys
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn arrows_and_enter_are_read_from_the_real_input_state() {
+        let down = keys_for(vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert!(down.down && !down.up && !down.enter);
+        assert_eq!(
+            down,
+            Keys {
+                down: true,
+                ..Keys::default()
+            }
+        );
+
+        let up = keys_for(vec![key_event(egui::Key::ArrowUp, egui::Modifiers::NONE)]);
+        assert_eq!(
+            up,
+            Keys {
+                up: true,
+                ..Keys::default()
+            }
+        );
+
+        let enter = keys_for(vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            enter,
+            Keys {
+                enter: true,
+                ..Keys::default()
+            }
+        );
+    }
+
+    #[test]
+    fn typing_letters_is_not_a_command_so_the_filter_still_gets_them() {
+        // Every letter must reach the text field; only the listed keys are
+        // consumed as commands.
+        let keys = keys_for(vec![egui::Event::Text("v".to_string())]);
+        assert_eq!(keys, Keys::default());
+    }
+
+    #[test]
+    fn a_consumed_arrow_is_not_left_for_the_focused_text_field() {
+        // The mechanism that makes Up/Down work at all: `logic` consumes the
+        // event, so a text field drawn afterwards cannot also act on it.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut after = None;
+        let _ = ctx.run_ui(input, |ui| {
+            assert!(Keys::take(ui.ctx()).down, "the arrow must be read");
+            after = Some(ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowDown)));
+        });
+        assert_eq!(after, Some(false), "it must not still be queued");
+    }
+
+    #[test]
+    fn down_stops_at_the_last_row() {
+        // The same two steps the key handler takes: saturating_add, then clamp.
+        let step_down =
+            |selected: usize, count: usize| clamp_selection(selected.saturating_add(1), count);
+        assert_eq!(step_down(0, 2), 1);
+        assert_eq!(step_down(1, 2), 1, "the last row is the end of the list");
+        assert_eq!(step_down(5, 6), 5);
+        assert_eq!(step_down(999, 6), 5);
+    }
+
+    #[test]
+    fn up_at_the_top_stays_at_the_top() {
+        assert_eq!(clamp_selection(0usize.saturating_sub(1), 3), 0);
+        assert_eq!(clamp_selection(1usize.saturating_sub(1), 3), 0);
+    }
+
+    #[test]
+    fn a_filter_that_shrinks_the_list_pulls_the_highlight_onto_a_real_row() {
+        // Filtering 100 entries down to 2 leaves the old index past the end;
+        // without the clamp the highlight vanishes and Enter does nothing.
+        assert_eq!(clamp_selection(57, 2), 1);
+        assert_eq!(clamp_selection(57, 1), 0);
+        assert_eq!(clamp_selection(0, 0), 0);
+    }
 
     #[test]
     fn a_short_entry_is_shown_as_is() {

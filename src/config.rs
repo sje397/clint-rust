@@ -41,8 +41,6 @@ pub struct Config {
     /// After choosing an entry, put focus back in the previous app and send
     /// Cmd+V. Needs Accessibility permission; see the banner in the UI.
     pub paste_on_select: bool,
-    /// Open the window under the mouse pointer rather than the last position.
-    pub show_at_cursor: bool,
     pub window_width: f32,
     pub window_height: f32,
     /// Clipboard poll interval. Clint used 200 ms.
@@ -55,12 +53,11 @@ impl Default for Config {
             port: DEFAULT_PORT,
             peers: Vec::new(),
             accept_from_peers_only: true,
-            max_entries: 200,
+            max_entries: 100,
             max_entry_bytes: 8 * 1024 * 1024,
             max_sync_bytes: 4 * 1024 * 1024,
             hotkey: DEFAULT_HOTKEY.to_string(),
             paste_on_select: true,
-            show_at_cursor: true,
             window_width: 460.0,
             window_height: 520.0,
             poll_ms: 200,
