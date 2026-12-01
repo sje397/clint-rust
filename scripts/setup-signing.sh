@@ -33,26 +33,81 @@ umask 077
 mkdir -p "$SIGNING_DIR"
 chmod 700 "$SIGNING_DIR"
 
-# Scoped to the code signing policy, so the certificate is not trusted as a
-# root for anything else.
+# ONE POLICY PER INVOCATION, AND THE SPELLINGS ARE NOT INTERCHANGEABLE.
+#
+# Measured 2026-12-01: a single `add-trusted-cert -p basic -p codesigning -p
+# sys-default` stores exactly ONE policy. The exported trust settings held
+# basicX509 alone, so two thirds of the intent was dropped without an error, and
+# every later run "fixed" trust by overwriting the one policy that was there.
+#
+# The names differ per command as well: `find-identity` takes `codesigning`,
+# `add-trusted-cert` takes `codeSign`, and `sys-default` is a find-identity
+# policy with no add-trusted-cert equivalent. The previous list mixed the two
+# vocabularies, so what it wrote could not match what codesign looks for.
+#
+# Both policies are needed. codesign asks for the identity under the code
+# signing policy, and evaluating that policy chains to basic trust; with either
+# one missing the lookup fails and codesign reports "no identity found" — a
+# message about a missing key that is actually a missing trust setting.
+TRUST_POLICIES=(basic codeSign)
+
+# WHO MAY WRITE THIS IS FIXED BY THE OS, NOT BY THE SESSION.
+#
+# `security authorizationdb read com.apple.trust-settings.admin` returns the
+# rule ["entitled", "authenticate-admin"]: an Apple-entitled process, or a human
+# typing an admin password. Root does not satisfy it. Measured tonight, both
+# ways: as root via sudo it answers "The authorization was denied since no user
+# interaction was possible", and run as root INSIDE the GUI session it puts a
+# dialog on screen and blocks. The user domain is gated the same way
+# ("entitled-session-owner-or-authenticate-session-owner").
+#
+# So this one step cannot be automated from an agent, however privileged. It
+# needs a person, once — after which the setting persists in the System keychain
+# and no build ever touches it again.
 grant_trust() {
-    security add-trusted-cert -r trustRoot -p codeSign \
-        -k "$HOME/Library/Keychains/login.keychain-db" \
-        "$SIGNING_DIR/cert.pem"
+    local policy rc=0
+    for policy in "${TRUST_POLICIES[@]}"; do
+        if [ "$(id -u)" -eq 0 ]; then
+            security add-trusted-cert -d -r trustRoot -p "$policy" \
+                -k /Library/Keychains/System.keychain \
+                "$SIGNING_DIR/cert.pem" || rc=1
+        else
+            security add-trusted-cert -r trustRoot -p "$policy" \
+                -k "$HOME/Library/Keychains/login.keychain-db" \
+                "$SIGNING_DIR/cert.pem" || rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# A trust setting that exists but does not satisfy the lookup looks exactly like
+# success from here, so the only honest report is a signature. This is the check
+# that would have caught the single-policy bug on the first run.
+verify_trust() {
+    local probe
+    probe="$(mktemp -t clintprobe)"
+    printf 'probe' > "$probe"
+    if codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "$probe" 2>/dev/null; then
+        rm -f "$probe"
+        return 0
+    fi
+    rm -f "$probe"
+    return 1
 }
 
 if [ "${1:-}" = "--grant-trust" ]; then
     grant_trust
-    echo "certificate trusted for code signing"
-    exit 0
+    if verify_trust; then
+        echo "certificate trusted, and codesign now signs with it"
+        exit 0
+    fi
+    echo "trust settings were written, but codesign still cannot sign:" >&2
+    echo "  security find-identity -v -p codesigning \"$KEYCHAIN\"" >&2
+    exit 1
 fi
 
 identity_exists() {
     security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$IDENTITY\""
-}
-
-identity_trusted() {
-    security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$IDENTITY\""
 }
 
 if identity_exists; then
@@ -117,23 +172,38 @@ EOF
     echo "identity '$IDENTITY' installed in $KEYCHAIN"
 fi
 
-if identity_trusted; then
-    echo "certificate is trusted for code signing"
+# The predicate is a signature, not find-identity. find-identity can report the
+# identity valid under the code signing policy while codesign still answers "no
+# identity found", because codesign judges it under the default policy set too.
+if verify_trust; then
+    echo "certificate is trusted, and codesign signs with it"
     exit 0
 fi
 
-if grant_trust 2>/dev/null; then
-    echo "certificate trusted for code signing"
+if grant_trust 2>/dev/null && verify_trust; then
+    echo "certificate trusted, and codesign now signs with it"
     exit 0
 fi
 
 cat <<MSG
 
-The certificate exists but is NOT YET TRUSTED for code signing, and codesign
-will refuse it until it is. That needs your approval, which this shell is not
-allowed to ask for. Run this from a Terminal window; it prompts once:
+The certificate exists but codesign will not use it, because it is not trusted
+for code signing yet. That needs your approval, and no agent can supply it: the
+admin trust-settings right is gated on "entitled" or "authenticate-admin", so
+root does not bypass it.
+
+Run this in your OWN Terminal window. It raises one approval prompt per policy
+(two), and it is a 10-year certificate, so it is a one-time cost:
 
     $PWD/scripts/setup-signing.sh --grant-trust
+
+Run it under sudo to write the setting system-wide, in the System keychain
+rather than your login keychain:
+
+    sudo $PWD/scripts/setup-signing.sh --grant-trust
+
+Do not run it from an agent's shell: the prompt is raised on the console, so it
+appears on your screen with no context and the agent waits behind it.
 
 MSG
 exit 2

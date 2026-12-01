@@ -20,6 +20,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# cargo is installed under ~/.cargo/bin, which only an interactive login shell
+# puts on PATH. A non-login caller (launchd, cron, an agent) sees "command not
+# found", which reads like a broken toolchain rather than a missing PATH entry.
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
 IDENTITY="clint-dev"
 KEYCHAIN="$HOME/Library/Keychains/clint-signing.keychain-db"
 BIN="target/release/clint"
