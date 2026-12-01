@@ -89,8 +89,10 @@ FIRST LAUNCH
 
       xattr -dr com.apple.quarantine /Applications/Clint.app
 
-  One or the other, once. Every later version you download from the same
-  project is signed with the same certificate, so this does not come back.
+  Do it once per download. The flag is set by whatever downloaded the image,
+  so a later version arrives with a fresh one and is refused again. What does
+  not come back is the Accessibility grant: that is recorded against the
+  certificate, which is the same in every release.
 
   Then look for it and you will not find it: Clint has no window and no Dock
   icon, and if a copy is already running a second launch exits immediately.
