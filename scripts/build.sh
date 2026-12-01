@@ -230,8 +230,24 @@ fi
 
 # bootout/bootstrap rather than kickstart: the job's program changed, and
 # launchd keeps the definition it was bootstrapped with.
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+#
+# Only when the login item exists. "Start at login" is optional, and with no
+# plist there is nothing to bootstrap: `launchctl bootstrap` then fails with a
+# bare "Bootstrap failed: 5: Input/output error", this script exits 5, and the
+# app is left DOWN — the install replaced the bundle and nothing started it.
+# Measured 2026-12-01. Without a login item, start it the way the user does.
+if [ -f "$PLIST" ]; then
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$PLIST"
+else
+    echo "no login item at $PLIST · starting the app directly"
+    pkill -f "$INSTALLED/Contents/MacOS/clint" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+        pgrep -f "$INSTALLED/Contents/MacOS/clint" >/dev/null || break
+        sleep 0.5
+    done
+    open "$INSTALLED"
+fi
 
 sleep 2
 pgrep -f "$INSTALLED/Contents/MacOS/clint" >/dev/null || {
