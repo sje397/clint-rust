@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Clint</string>
+	<key>CFBundleDisplayName</key>
+	<string>Clint</string>
+	<key>CFBundleIdentifier</key>
+	<string>au.com.scottellis.clint</string>
+	<key>CFBundleExecutable</key>
+	<string>clint</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<!-- A menu-bar app: no Dock tile, no application menu, and the panel is the
+	     only window. This also matches the Accessory activation policy set at
+	     runtime, and it is what makes the app presentable to the Accessibility
+	     privacy pane — a bare executable inside Contents/MacOS is not. -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

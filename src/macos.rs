@@ -9,11 +9,16 @@ use std::time::{Duration, Instant};
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
-    NSPasteboard, NSRunningApplication, NSScreen, NSWorkspace,
+    NSPasteboard, NSRunningApplication, NSScreen, NSWorkspace, NSWindow,
 };
+
+/// The panel's window title, and the only handle on it from outside eframe.
+pub const WINDOW_TITLE: &str = "Clint";
 
 /// Virtual key code for 'V'. macOS key codes describe physical key positions,
 /// not characters, so this is correct for the QWERTY family regardless of the
@@ -116,6 +121,72 @@ pub fn activation_policy() -> &'static str {
         "prohibited"
     } else {
         "other"
+    }
+}
+
+/// A window this process owns, as macOS currently sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OwnWindow {
+    pub visible: bool,
+    pub alpha: f64,
+    /// AppKit coordinates: origin bottom-left, y upwards. Reported only so a
+    /// log line can say where the window server actually put the panel, which
+    /// is the one fact a position bug cannot be diagnosed without.
+    pub origin: (f64, f64),
+    pub size: (f64, f64),
+}
+
+/// Our panel window, if AppKit is holding one.
+///
+/// Found by title because that is the only handle this process has on it:
+/// eframe does not hand the window out, and `NSApp.windows` also carries the
+/// menu-bar item's private window, which must not be touched.
+fn own_window() -> Option<Retained<NSWindow>> {
+    let mtm = MainThreadMarker::new()?;
+    let app = NSApplication::sharedApplication(mtm);
+    app.windows()
+        .iter()
+        .find(|window| window.title().to_string() == WINDOW_TITLE)
+}
+
+/// What the window server thinks of the panel. `None` outside the main thread,
+/// or before the window exists.
+///
+/// This exists because the app's own belief is not the same thing. eframe calls
+/// `set_visible(true)` on the first painted frame regardless of the
+/// `with_visible(false)` it was given ("we keep hidden until we've painted
+/// something"), so the panel can be on screen while this process believes it is
+/// hidden — and everything that answers the keyboard is gated on that belief.
+pub fn own_window_state() -> Option<OwnWindow> {
+    let window = own_window()?;
+    let frame = window.frame();
+    Some(OwnWindow {
+        visible: window.isVisible(),
+        alpha: window.alphaValue(),
+        origin: (frame.origin.x, frame.origin.y),
+        size: (frame.size.width, frame.size.height),
+    })
+}
+
+/// Make the panel invisible without ordering it out, so that a window the
+/// window server is about to show cannot flash.
+pub fn own_window_set_alpha(alpha: f64) -> bool {
+    match own_window() {
+        Some(window) => {
+            window.setAlphaValue(alpha);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn own_window_order_out() -> bool {
+    match own_window() {
+        Some(window) => {
+            window.orderOut(None::<&AnyObject>);
+            true
+        }
+        None => false,
     }
 }
 

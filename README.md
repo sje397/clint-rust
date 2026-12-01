@@ -47,6 +47,13 @@ Paste-back
   (System Settings, Privacy & Security, Accessibility). Without it the app logs
   a warning at startup and degrades to copy-and-close, which still works —
   press Cmd+V yourself.
+- The permission can only be granted to an application bundle, so the thing you
+  enrol is `Clint.app` (see Build). A bare executable cannot be added to that
+  list: there is no bundle identifier for the privacy pane to key on, and the
+  app never appears there even while it is running.
+- Opening the panel and finding Enter does nothing new, with the startup warning
+  the only clue, is what a missing grant looks like. The button at the top right
+  of the panel closes it without pasting.
 
 Sync
 - Same protocol as the Qt version: a plain-text UDP datagram per change, on one
@@ -61,14 +68,14 @@ Sync
 
 | | Clint (Qt, 2014) | this |
 |---|---|---|
-| Opening | tray click | global hotkey or tray click, positioned at the cursor |
+| Opening | tray click | global hotkey or tray click, centred on screen |
 | Navigation | mouse only | keyboard, with type-to-filter |
 | Paste-back | copies and hides | copies, hides, pastes into the focused app |
 | Pinning | none | pin entries so eviction and Clear skip them |
 | Persistence | in-memory list, geometry only | entries on disk, 0600, atomic writes |
 | Duplicate handling | deletes matches, re-inserts at top | same, and carries the pin and hit count over |
 | Quit | right-click or double-click the tray icon | Quit in the panel; the tray icon does not quit on click |
-| Window position | last saved geometry | at the cursor, every time |
+| Window position | last saved geometry | centred on screen, every time |
 
 ## Sync example
 
@@ -83,18 +90,37 @@ you copy. Bind it to a network you control.
 
 ## Build
 
-    ./scripts/build.sh         # build, sign, restart the menu-bar app
+    ./scripts/build.sh         # build, sign, install, restart the menu-bar app
     ./scripts/build.sh --no-restart
-    cargo test                 # 98 tests, no GUI required
+    cargo test                 # 102 tests, no GUI required
     cargo clippy --all-targets -- -D warnings
 
 Do not use `cargo build --release` on its own for a build you intend to run.
-The binary has to be signed with the `clint-dev` identity or paste-back will
-stop working after the next rebuild, silently: macOS stores an Accessibility
-grant as a requirement over the binary's code, and an unsigned (ad-hoc) binary
-gets a new cdhash on every build, so the grant stops matching while the switch
-in System Settings still reads as on. `./scripts/setup-signing.sh` creates that
-identity once, in its own keychain.
+Two things have to be right, and neither is visible from a passing build.
+
+Signing. macOS stores an Accessibility grant as a requirement over the code that
+asked for it. For an unsigned binary that requirement is its cdhash, which
+changes on every build, so the grant stops matching after the next rebuild while
+the switch in System Settings still reads as on. Signing with the `clint-dev`
+identity makes the stored requirement "signed by this certificate", which
+survives rebuilds. `./scripts/setup-signing.sh` creates that identity once, in
+its own keychain, unlocked from a password file so a rebuild after a reboot does
+not need a prompt.
+
+Being a bundle. A grant can only be given to an application, so the build
+assembles `dist/Clint.app`, signs the bundle, installs it to
+`~/Applications/Clint.app`, and writes the LaunchAgent that starts it — a stale
+path in that agent is a menu-bar app that quietly stops coming back.
+
+Two steps need a person, because macOS will not let a process do them:
+
+    ./scripts/setup-signing.sh --grant-trust   # trust the certificate (one prompt)
+    ./scripts/build.sh                         # then build and sign
+
+Until the certificate is trusted, `codesign` reports `clint-dev: no identity
+found` — which means "not trusted", not "not present". After that, grant
+Accessibility to Clint.app in System Settings; the first panel that asks for a
+paste raises the prompt itself.
 
 macOS only (the pasteboard, hotkey and event-posting layers are all
 platform code behind `src/macos.rs`).

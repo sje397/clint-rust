@@ -57,6 +57,45 @@ impl Keys {
     }
 }
 
+/// What to do about the window's actual state, as a pure decision so the
+/// states can be tested without a window server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fix {
+    /// Nothing: the window server and this process agree.
+    None,
+    /// The window is on screen while it should be hidden. Drop the alpha so the
+    /// correction is not visible, then order it out on the next pass — one step
+    /// cannot do both, because an ordered-out window cannot be caught before the
+    /// frame that shows it is painted.
+    MakeInvisible,
+    /// The alpha is already dropped; finish the job.
+    OrderOut,
+    /// Hidden, but left transparent by an interrupted correction. A window that
+    /// is transparent when it is next shown reads as a hang, so put it back.
+    RestoreAlpha,
+}
+
+fn visibility_fix(shown: bool, alpha_hidden: bool, state: Option<macos::OwnWindow>) -> Fix {
+    if shown {
+        return Fix::None;
+    }
+    let Some(state) = state else {
+        return Fix::None;
+    };
+    if !state.visible {
+        return if state.alpha != 1.0 {
+            Fix::RestoreAlpha
+        } else {
+            Fix::None
+        };
+    }
+    if alpha_hidden {
+        Fix::OrderOut
+    } else {
+        Fix::MakeInvisible
+    }
+}
+
 /// Keep the highlight inside the rows that are actually on screen. `count` is
 /// the number of visible rows, which the filter changes as it is typed.
 fn clamp_selection(selected: usize, count: usize) -> usize {
@@ -90,6 +129,9 @@ pub struct Ui {
     /// acted on while it is, because while hidden egui hands back the input
     /// state of the last shown frame and would re-fire the last key.
     shown: bool,
+    /// Set once the window's alpha has been dropped to hide a window the window
+    /// server was about to show. See `reconcile_visibility`.
+    alpha_hidden: bool,
     cache: Option<(u64, String, Vec<Row>)>,
     notice_shown: Option<(String, Instant)>,
     /// `--show` asked for the panel on the first frame, when there has been no
@@ -139,6 +181,7 @@ impl Ui {
             ax_trusted,
             allow_close: false,
             shown: false,
+            alpha_hidden: false,
             cache: None,
             notice_shown: None,
             start_shown,
@@ -236,10 +279,10 @@ impl Ui {
             }
         );
 
-        // Centred on the screen the pointer is on, every time it is shown.
-        // Not "wherever it was last time": a panel that reappears at a stale
-        // position, or on a display that is no longer attached, reads as a
-        // bug in the app rather than as remembered state.
+        // Centred on the main screen (the one with the menu bar) every time it
+        // is shown. Not "wherever it was last time": a panel that reappears at
+        // a stale position, or on a display that is no longer attached, reads
+        // as a bug in the app rather than as remembered state.
         let w = self.config.window_width as f64;
         let h = self.config.window_height as f64;
         match macos::centered_position(w, h) {
@@ -256,6 +299,10 @@ impl Ui {
             None => crate::logln!("ui: no screen to centre on, leaving the window where it is"),
         }
 
+        // A window hidden with alpha 0 must be opaque again before it is
+        // shown, or the panel comes back invisible and looks like a hang.
+        macos::own_window_set_alpha(1.0);
+        self.alpha_hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         macos::activate_self();
@@ -269,6 +316,60 @@ impl Ui {
         self.shown = false;
         self.flush();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Keep "the window is visible" and `shown` saying the same thing.
+    ///
+    /// eframe breaks that on its own: its first painted frame calls
+    /// `set_visible(true)` whatever `with_visible(false)` asked for ("we keep
+    /// hidden until we've painted something"). So a menu-bar app that has never
+    /// been opened comes up on screen anyway, positioned wherever the window
+    /// server felt like, while this process believes it is hidden — and every
+    /// key, Escape included, is gated on that belief. It looks like a window
+    /// that cannot be closed.
+    ///
+    /// The correction is two steps because it has to be: drop the alpha first
+    /// (before the frame that follows gets painted, so the show cannot flash),
+    /// then order the window out on the next pass. After that this is a
+    /// reconcile loop — one AppKit read per frame while hidden, and a logged
+    /// correction if reality ever disagrees again, which is what makes a
+    /// regression here visible instead of silent.
+    fn reconcile_visibility(&mut self, ctx: &egui::Context) {
+        let fix = visibility_fix(
+            self.shown,
+            self.alpha_hidden,
+            macos::own_window_state(),
+        );
+        match fix {
+            Fix::None => {}
+            Fix::MakeInvisible => {
+                macos::own_window_set_alpha(0.0);
+                self.alpha_hidden = true;
+                // Ask egui to hide it as well, so its own idea of the window
+                // matches what has just been done to it.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.request_repaint();
+                if let Some(state) = macos::own_window_state() {
+                    crate::logln!(
+                        "ui: the framework showed the window while hidden · taking it back \
+                         down (it was at ({:.0}, {:.0}) {:.0}x{:.0})",
+                        state.origin.0,
+                        state.origin.1,
+                        state.size.0,
+                        state.size.1
+                    );
+                }
+            }
+            Fix::OrderOut => {
+                macos::own_window_order_out();
+                macos::own_window_set_alpha(1.0);
+                self.alpha_hidden = false;
+            }
+            Fix::RestoreAlpha => {
+                macos::own_window_set_alpha(1.0);
+                self.alpha_hidden = false;
+            }
+        }
     }
 
     /// Hide, and hand the keyboard back to where the user came from.
@@ -460,15 +561,34 @@ impl Ui {
                     }),
             )
             .show(root, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("filter clipboard history")
-                        .desired_width(f32::INFINITY),
-                );
-                if self.focus_filter {
-                    response.request_focus();
-                    self.focus_filter = false;
-                }
+                ui.horizontal(|ui| {
+                    // Escape hides the panel, but a window with no visible way
+                    // out is one dropped keystroke away from looking stuck —
+                    // and a stuck-looking window is exactly what a leaked one
+                    // looked like. The field is sized explicitly rather than
+                    // left to fill, so the button cannot be pushed off the row.
+                    let height = ui.spacing().interact_size.y;
+                    let close_width = 24.0;
+                    let field_width =
+                        (ui.available_width() - close_width - ui.spacing().item_spacing.x)
+                            .max(60.0);
+                    let response = ui.add_sized(
+                        [field_width, height],
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .hint_text("filter clipboard history"),
+                    );
+                    if self.focus_filter {
+                        response.request_focus();
+                        self.focus_filter = false;
+                    }
+                    if ui
+                        .add_sized([close_width, height], egui::Button::new("✕"))
+                        .on_hover_text("close · Esc")
+                        .clicked()
+                    {
+                        self.hide(ui.ctx());
+                    }
+                });
             });
 
         egui::Panel::bottom("clint_status")
@@ -670,6 +790,7 @@ impl eframe::App for Ui {
         }
 
         self.poll_global_input(ctx);
+        self.reconcile_visibility(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.allow_close {
@@ -743,7 +864,13 @@ mod tests {
             ..Default::default()
         };
         let mut keys = Keys::default();
-        let _ = ctx.run_ui(input, |ui| keys = Keys::take(ui.ctx()));
+        // There is no renderer here, and egui panics when a frame's texture
+        // deltas are dropped unapplied: drawing text allocates a font atlas
+        // texture, so every one of these tests hit that panic and none of them
+        // could pass. Clearing the deltas is the documented way to say "this
+        // frame was never going to be drawn".
+        let mut output = ctx.run_ui(input, |ui| keys = Keys::take(ui.ctx()));
+        output.textures_delta.clear();
         keys
     }
 
@@ -755,6 +882,59 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    fn own(visible: bool, alpha: f64) -> Option<macos::OwnWindow> {
+        Some(macos::OwnWindow {
+            visible,
+            alpha,
+            origin: (0.0, 0.0),
+            size: (460.0, 520.0),
+        })
+    }
+
+    /// eframe shows the root window on its first painted frame whatever
+    /// `with_visible(false)` asked for, so a menu-bar app that has never been
+    /// opened comes up on screen. Everything that answers the keyboard is gated
+    /// on `shown`, so a window that leaks visible cannot be closed with Escape:
+    /// it reads as a hang, and preventing that is what this decision is for.
+    #[test]
+    fn a_window_that_leaks_visible_is_taken_back_down() {
+        // The leak: on screen, opaque, while this process believes it is hidden.
+        assert_eq!(
+            visibility_fix(false, false, own(true, 1.0)),
+            Fix::MakeInvisible
+        );
+        // Second pass: already transparent, so it can be ordered out unseen.
+        assert_eq!(visibility_fix(false, true, own(true, 0.0)), Fix::OrderOut);
+    }
+
+    #[test]
+    fn a_hidden_window_is_left_alone() {
+        // Hidden and opaque: the normal state of a menu-bar app.
+        assert_eq!(visibility_fix(false, false, own(false, 1.0)), Fix::None);
+        // No window yet, or not on the main thread.
+        assert_eq!(visibility_fix(false, false, None), Fix::None);
+    }
+
+    /// A correction that stopped between its two steps leaves the window
+    /// transparent. If that is not undone, the next show makes it visible with
+    /// alpha 0 — a panel that is there and cannot be seen or clicked.
+    #[test]
+    fn an_interrupted_correction_is_undone() {
+        assert_eq!(
+            visibility_fix(false, true, own(false, 0.0)),
+            Fix::RestoreAlpha
+        );
+    }
+
+    /// While the panel is up, the window server saying "visible" is the correct
+    /// answer, not a leak: the decision must not touch it, or a reconcile pass
+    /// would hide the window the user is typing into.
+    #[test]
+    fn a_shown_panel_is_never_touched() {
+        assert_eq!(visibility_fix(true, false, own(true, 1.0)), Fix::None);
+        assert_eq!(visibility_fix(true, true, own(true, 0.0)), Fix::None);
     }
 
     #[test]
@@ -806,10 +986,11 @@ mod tests {
             ..Default::default()
         };
         let mut after = None;
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             assert!(Keys::take(ui.ctx()).down, "the arrow must be read");
             after = Some(ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowDown)));
         });
+        output.textures_delta.clear();
         assert_eq!(after, Some(false), "it must not still be queued");
     }
 

@@ -29,6 +29,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSEvent",
     "NSScreen",
     "NSResponder",
+    "NSWindow",
 ] }
 
 [profile.release]

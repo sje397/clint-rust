@@ -227,7 +227,7 @@ fn main() {
     let ui_start_visible = cli.show;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Clint")
+            .with_title(macos::WINDOW_TITLE)
             .with_inner_size([window_width, window_height])
             .with_min_inner_size([320.0, 220.0])
             .with_decorations(false)
@@ -248,7 +248,7 @@ fn main() {
     let ui_core = Arc::clone(&core);
     let ui_sync = Arc::clone(&sync_state);
     let run = eframe::run_native(
-        "Clint",
+        macos::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::ThemePreference::System);
