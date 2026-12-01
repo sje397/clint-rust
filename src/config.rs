@@ -33,8 +33,8 @@ pub struct Config {
     /// peer nor loopback. Off means any host that can reach the port can
     /// overwrite your clipboard.
     pub accept_from_peers_only: bool,
-    /// How many entries to keep. Pinned entries are never evicted, so the
-    /// list can exceed this.
+    /// How many entries to keep. Eviction drops the oldest first, and always
+    /// leaves the most recent one even if it exceeds this.
     pub max_entries: usize,
     /// Refuse a single entry larger than this. Guards against a stray
     /// multi-megabyte copy filling the history file.
