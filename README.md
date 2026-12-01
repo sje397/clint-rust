@@ -30,6 +30,36 @@ in place, and the Accessibility grant survives because the signature does not
 change identity. Running `cargo build --release` and copying the binary
 yourself does not, and the failure looks like the app ignoring you: see Build.
 
+## Installing a release build
+
+Releases carry `Clint-0.1.0.dmg`. Drag Clint to Applications, then:
+
+    xattr -d com.apple.quarantine /Applications/Clint.app
+
+That line is needed because the build is signed with a local certificate, not an
+Apple Developer ID, so it is neither notarised nor approved by Apple. Gatekeeper
+refuses it on first launch, and the same build on this machine is reported as
+`rejected origin=clint-dev`. `xattr -d` removes the flag the browser put on the
+download; it is the decision System Settings → Privacy & Security → "Open
+Anyway" makes after a refused launch, made without the round trip. The app is
+still a binary nobody has vouched for but me, so if that matters to you, build
+it: the four commands above give you the same thing from source you can read.
+
+The Accessibility grant is unaffected by quarantine. It is recorded against the
+signing identity, unchanged between releases, so a later release does not reset
+it and does not need to be re-allowed:
+
+    $ codesign -d -r- /Applications/Clint.app
+    designated => identifier "au.com.scottellis.clint" and certificate leaf = H"ab6c41f8d9220f21e754e48c4fd5b6f149b97fb8"
+
+On a machine where that certificate is not trusted, macOS will ask you to
+allow the app to run before any of this. Which is to say: the download route is
+for trying it out. The path that leaves you with a build you control is the one
+in Getting started.
+
+Each release lists its sha256 in the notes; `shasum -a 256 Clint-0.1.0.dmg`
+should match it.
+
 ## Usage
 
     clint [options]
@@ -182,6 +212,14 @@ To remove it:
 
 Then delete the leftover Clint entry in System Settings → Privacy & Security →
 Accessibility.
+
+To assemble a release rather than install one:
+
+    ./scripts/package.sh
+
+It drives `build.sh --no-install` — so it stops at a signed `dist/Clint.app` and
+leaves your own install, login item and running copy alone — then wraps that in
+`dist/Clint-<version>.dmg`.
 
 macOS only (the pasteboard, hotkey and event-posting layers are all
 platform code behind `src/macos.rs`).
