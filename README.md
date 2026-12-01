@@ -38,10 +38,9 @@ yourself does not, and the failure looks like the app ignoring you: see Build.
 
 ## Installing a release build
 
-Releases carry
-[`Clint-0.1.0.dmg`](https://github.com/sje397/clint-rust/releases/latest). Drag
-Clint to `/Applications`, eject the image, then run this against the copy you
-kept:
+Releases carry a `Clint-<version>.dmg`
+([latest](https://github.com/sje397/clint-rust/releases/latest)). Drag Clint to
+`/Applications`, eject the image, then run this against the copy you kept:
 
     xattr -dr com.apple.quarantine /Applications/Clint.app
 
@@ -81,8 +80,8 @@ allow the app to run before any of this. Which is to say: the download route is
 for trying it out. The path that leaves you with a build you control is the one
 in Getting started.
 
-Each release lists its sha256 in the notes; `shasum -a 256 Clint-0.1.0.dmg`
-should match it.
+Each release lists its sha256 in the notes; `shasum -a 256` on the image you
+downloaded should match it.
 
 ## Usage
 
