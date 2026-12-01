@@ -17,6 +17,12 @@
 #
 #   ./scripts/build.sh                build, sign, install, restart
 #   ./scripts/build.sh --no-restart   build, sign and install only
+#   ./scripts/build.sh --no-install   build, sign and make dist/Clint.app, but
+#                                     touch nothing outside the work tree: no
+#                                     ~/Applications copy, no login item, no
+#                                     restart. This is what scripts/package.sh
+#                                     uses, so a distributed build cannot
+#                                     disturb the build machine's install.
 #   ./scripts/build.sh --adhoc        sign ad-hoc instead of with the
 #                                     certificate: no keychain, so no authorisation
 #                                     prompt is possible, but the grant binds to
@@ -50,10 +56,12 @@ INSTALLED="$HOME/Applications/Clint.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 RESTART=1
+INSTALL=1
 USE_CERT=1
 for arg in "$@"; do
     case "$arg" in
         --no-restart) RESTART=0 ;;
+        --no-install) INSTALL=0 ;;
         --adhoc)      USE_CERT=0 ;;
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
     esac
@@ -177,6 +185,12 @@ installed_id="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist
     echo "bundle identifier is '$installed_id', expected '$BUNDLE_ID'" >&2
     exit 1
 }
+
+echo "built $APP · $VERSION · $(codesign -dvvv "$APP" 2>&1 | grep '^CDHash=')"
+if [ "$INSTALL" = 0 ]; then
+    exit 0
+fi
+
 
 mkdir -p "$HOME/Applications"
 rm -rf "$INSTALLED"
