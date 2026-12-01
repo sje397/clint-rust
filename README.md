@@ -14,6 +14,12 @@ regenerates them.*
 
 ## Getting started
 
+Two routes. [Releases](https://github.com/sje397/clint-rust/releases/latest)
+carry a signed-but-not-notarised `.dmg` — quick, but Gatekeeper will refuse the
+first launch and macOS will say so. Building takes four commands and leaves you
+with a binary you compiled from source you can read; it is the route that does
+not ask you to take anything on trust.
+
 Needs macOS, the Xcode command line tools and a Rust toolchain.
 
     git clone https://github.com/sje397/clint-rust && cd clint-rust
@@ -32,7 +38,8 @@ yourself does not, and the failure looks like the app ignoring you: see Build.
 
 ## Installing a release build
 
-Releases carry `Clint-0.1.0.dmg`. Drag Clint to Applications, then:
+Releases carry
+[`Clint-0.1.0.dmg`](https://github.com/sje397/clint-rust/releases/latest). Drag Clint to Applications, then:
 
     xattr -d com.apple.quarantine /Applications/Clint.app
 
