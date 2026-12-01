@@ -38,6 +38,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# A build started from a launchd job runs in the System session, where the
+# login keychain is invisible and codesign reports "no identity found" for a
+# certificate that is valid and trusted. That is a fault of the session, not of
+# the signing setup, so hand the whole build to the GUI session instead: same
+# uid, same home, keychains visible. See scripts/in-gui-session.sh.
+if [ "$(launchctl managername 2>/dev/null)" != "Aqua" ] && [ -z "${CLINT_IN_GUI_SESSION:-}" ]; then
+    exec "$PWD/scripts/in-gui-session.sh" "$PWD/scripts/build.sh" "$@"
+fi
+
 # cargo lives in ~/.cargo/bin, which only an interactive login shell puts on
 # PATH. A non-login caller (launchd, cron, a build runner) sees "command not
 # found", which reads like a broken toolchain rather than a missing PATH entry.

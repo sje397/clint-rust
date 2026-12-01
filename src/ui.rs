@@ -249,7 +249,8 @@ pub struct Ui {
     /// setting that is not remembered is not a setting.
     dir: PathBuf,
     /// Whether the login item is enabled, as launchd last reported it. `None`
-    /// when it cannot be read, or when there is no login item installed.
+    /// when launchd did not answer; no plist installed reads as off, because
+    /// switching it on installs one.
     startup_enabled: Option<bool>,
     /// When a setting last changed. See `CONFIG_SAVE_DELAY`.
     config_dirty_since: Option<Instant>,
@@ -628,15 +629,12 @@ impl Ui {
 
     /// Re-read whether the login item is enabled.
     ///
-    /// `None` covers both "no login item installed" and "launchd did not
-    /// answer", and the settings row says which: a checkbox that cannot take
-    /// effect must not look like one that can.
+    /// `None` means launchd did not answer, and the settings row says so: a
+    /// checkbox that cannot take effect must not look like one that can. No
+    /// plist is not that case — it reads as off and can be switched on, because
+    /// enabling it installs the agent.
     fn refresh_startup(&mut self) {
-        self.startup_enabled = if startup::is_installed() {
-            startup::is_enabled()
-        } else {
-            None
-        };
+        self.startup_enabled = startup::state();
     }
 
     /// A setting changed. The write waits out `CONFIG_SAVE_DELAY` so a slider
@@ -805,7 +803,6 @@ impl Ui {
             }
         }
     }
-
 
     /// Ask macOS for the Accessibility grant — the dialog and nothing else.
     ///
@@ -1096,7 +1093,6 @@ impl Ui {
         let current_opacity = self.config.opacity;
         let current_paste = self.config.paste_on_select;
         let startup_enabled = self.startup_enabled;
-        let installed = startup::is_installed();
         let ax_trusted = self.ax_trusted;
         let hotkey = self.config.hotkey.clone();
         let notice = self
@@ -1219,11 +1215,9 @@ impl Ui {
                         let mut off = false;
                         ui.add_enabled(false, egui::Checkbox::new(&mut off, "Start at login"));
                         ui.label(
-                            egui::RichText::new(if installed {
-                                "launchd did not report a state for the login item."
-                            } else {
-                                "No login item installed."
-                            })
+                            egui::RichText::new(
+                                "launchd did not report a state for the login item.",
+                            )
                             .size(11.0)
                             .color(warning),
                         );

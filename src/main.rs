@@ -91,6 +91,16 @@ fn main() {
         cfg.hotkey
     );
 
+    // Read here as well as in the settings window, because when this setting is
+    // wrong the window is the thing that is wrong, and this line is then the
+    // only record of what launchd actually said.
+    let login = match startup::state() {
+        Some(true) => "enabled",
+        Some(false) => "off",
+        None => "unknown, launchd did not answer",
+    };
+    logln!("startup: login item {login}");
+
     // History.
     let history_path = dir.join("history.json");
     let (mut history, warnings) = History::load(&history_path);
