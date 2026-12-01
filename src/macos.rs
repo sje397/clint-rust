@@ -14,7 +14,7 @@ use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
-    NSPasteboard, NSRunningApplication, NSScreen, NSWorkspace, NSWindow,
+    NSPasteboard, NSRunningApplication, NSScreen, NSWindow, NSWorkspace,
 };
 
 /// The panel's window title, and the only handle on it from outside eframe.
@@ -324,7 +324,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// The probe runs at least once, so a zero timeout still reports a condition
 /// that is already true — that is what lets `activate_and_wait` skip the whole
 /// poll when the target never lost focus.
-pub fn wait_until(timeout: Duration, interval: Duration, mut probe: impl FnMut() -> bool) -> Option<Duration> {
+pub fn wait_until(
+    timeout: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> bool,
+) -> Option<Duration> {
     let start = Instant::now();
     loop {
         if probe() {
@@ -445,16 +449,15 @@ mod tests {
     #[test]
     fn wait_until_keeps_polling_until_true() {
         let mut probes = 0;
-        let waited = wait_until(
-            Duration::from_millis(500),
-            Duration::from_millis(5),
-            || {
-                probes += 1;
-                probes >= 4
-            },
-        );
+        let waited = wait_until(Duration::from_millis(500), Duration::from_millis(5), || {
+            probes += 1;
+            probes >= 4
+        });
         assert_eq!(probes, 4, "each false probe must be answered by another");
-        assert!(waited.is_some(), "a condition that becomes true is a success");
+        assert!(
+            waited.is_some(),
+            "a condition that becomes true is a success"
+        );
         assert!(
             waited.unwrap() >= Duration::from_millis(10),
             "three missed probes cost two intervals of real time, so the \

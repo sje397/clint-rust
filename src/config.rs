@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 34123;
 pub const DEFAULT_HOTKEY: &str = "cmd+shift+v";
+/// How opaque the panel is by default. Not 1.0: the point of the panel is to
+/// read the clipboard while still seeing what is behind it.
+pub const DEFAULT_OPACITY: f32 = 0.8;
+/// Below this the text stops being legible against whatever is behind it, so a
+/// translucent-readability setting has a floor rather than going to nothing.
+pub const OPACITY_FLOOR: f32 = 0.35;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +47,8 @@ pub struct Config {
     /// After choosing an entry, put focus back in the previous app and send
     /// Cmd+V. Needs Accessibility permission; see the banner in the UI.
     pub paste_on_select: bool,
+    /// Opacity of the panel, 1.0 being solid. Remembered across launches.
+    pub opacity: f32,
     pub window_width: f32,
     pub window_height: f32,
     /// Clipboard poll interval. Clint used 200 ms.
@@ -58,6 +66,7 @@ impl Default for Config {
             max_sync_bytes: 4 * 1024 * 1024,
             hotkey: DEFAULT_HOTKEY.to_string(),
             paste_on_select: true,
+            opacity: DEFAULT_OPACITY,
             window_width: 460.0,
             window_height: 520.0,
             poll_ms: 200,
@@ -94,6 +103,15 @@ impl Config {
         if self.max_sync_bytes < 4096 {
             self.max_sync_bytes = 4096;
             fixed.push("max_sync_bytes floor is 4096".to_string());
+        }
+        // is_finite first: every comparison against NaN is false, so a NaN in
+        // the file would otherwise pass both of the bounds below.
+        if !self.opacity.is_finite() || self.opacity < OPACITY_FLOOR {
+            self.opacity = OPACITY_FLOOR;
+            fixed.push(format!("opacity floored at {OPACITY_FLOOR}"));
+        } else if self.opacity > 1.0 {
+            self.opacity = 1.0;
+            fixed.push("opacity capped at 1.0".to_string());
         }
         if self.window_width < 260.0 {
             self.window_width = 260.0;
@@ -222,6 +240,11 @@ pub struct Cli {
     pub no_paste: bool,
     pub no_sync: bool,
     pub show: bool,
+    /// Open the settings window instead of the entry panel. Settings is
+    /// otherwise only reachable through the menu-bar icon, which makes it the
+    /// one part of the app that cannot be opened for a look by anything except
+    /// a human with a mouse.
+    pub settings: bool,
 }
 
 impl Cli {
@@ -263,6 +286,7 @@ OPTIONS:
       --no-paste        do not auto-paste after selecting an entry
       --no-sync         ignore peers for this run
       --show            start with the entry panel open instead of hidden
+      --settings        start with the settings window open instead
   -d, --dir <path>      data directory (default ~/Library/Application Support/clint)
   -h, --help            show this message
   -V, --version         show the version
@@ -298,6 +322,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
             "--no-paste" => cli.no_paste = true,
             "--no-sync" => cli.no_sync = true,
             "--show" => cli.show = true,
+            "--settings" => cli.settings = true,
             "-d" | "--dir" => cli.dir = Some(PathBuf::from(it.next().ok_or("--dir needs a path")?)),
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -360,6 +385,54 @@ mod tests {
     fn no_sync_clears_peers_for_the_run() {
         let cli = parse_args(args(&["-n", "b", "--no-sync"])).unwrap();
         assert!(cli.apply(Config::default()).peers.is_empty());
+    }
+
+    /// The panel starts translucent, because reading the clipboard while still
+    /// seeing what is behind it is what the setting is for.
+    #[test]
+    fn the_panel_is_not_solid_by_default() {
+        let opacity = Config::default().opacity;
+        assert!(opacity < 1.0);
+        assert!(opacity >= OPACITY_FLOOR);
+    }
+
+    /// Both ends, and the value that is not a number at all: `NaN < floor` and
+    /// `NaN > 1.0` are both false, so a bounds test alone lets a NaN through
+    /// and the window is then set to an alpha nothing can see.
+    #[test]
+    fn opacity_outside_the_usable_range_is_pulled_back() {
+        let mut too_low = Config {
+            opacity: 0.0,
+            ..Config::default()
+        };
+        assert!(!too_low.validate().is_empty());
+        assert_eq!(too_low.opacity, OPACITY_FLOOR);
+
+        let mut too_high = Config {
+            opacity: 1.5,
+            ..Config::default()
+        };
+        assert!(!too_high.validate().is_empty());
+        assert_eq!(too_high.opacity, 1.0);
+
+        let mut nan = Config {
+            opacity: f32::NAN,
+            ..Config::default()
+        };
+        nan.validate();
+        assert_eq!(nan.opacity, OPACITY_FLOOR);
+    }
+
+    /// A value inside the range is left exactly as it was. Without this the
+    /// three cases above would also pass for a rule that always overwrites.
+    #[test]
+    fn an_opacity_inside_the_range_is_left_alone() {
+        let mut fine = Config {
+            opacity: 0.62,
+            ..Config::default()
+        };
+        assert!(fine.validate().is_empty());
+        assert_eq!(fine.opacity, 0.62);
     }
 
     #[test]

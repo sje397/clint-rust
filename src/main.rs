@@ -10,6 +10,7 @@ mod history;
 mod icon;
 mod logging;
 mod macos;
+mod startup;
 mod sync;
 mod ui;
 
@@ -220,11 +221,14 @@ fn main() {
         }
     };
 
+    // The UI writes settings back here, so it needs the directory the config
+    // was read from rather than a path of its own.
+    let ui_dir = dir.clone();
     let window_width = cfg.window_width;
     let window_height = cfg.window_height;
     // --show: the window is created visible and Ui opens it on its first frame,
     // so the panel never flashes in at the default position first.
-    let ui_start_visible = cli.show;
+    let ui_start_visible = cli.show || cli.settings;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(macos::WINDOW_TITLE)
@@ -269,7 +273,9 @@ fn main() {
                 hotkey_manager,
                 hotkey_id,
                 hotkey_note,
-                cli.show,
+                ui_dir,
+                cli.show || cli.settings,
+                cli.settings,
             )))
         }),
     );

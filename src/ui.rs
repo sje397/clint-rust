@@ -4,15 +4,17 @@
 //! process keeps running behind the menu-bar icon, and the hotkey brings it
 //! back — the same shape as Clint's tray popup.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::{MouseButtonState, TrayIcon, TrayIconEvent};
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::core::Core;
 use crate::macos::{self, FrontApp};
+use crate::startup;
 use crate::sync::SyncState;
 
 /// Longest preview drawn in a row, in characters.
@@ -21,6 +23,96 @@ const PREVIEW_CHARS: usize = 110;
 const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
 const ROW_HEIGHT: f32 = 22.0;
 const SIDE_BUTTON: f32 = 18.0;
+
+/// Row marks. Both are characters the fonts egui COMPILES IN carry, which
+/// matters more than it looks: a mark the font lacks draws nothing, and an
+/// empty control looks exactly like a missing one.
+///
+/// Measured against epaint's bundled faces, not assumed. A star (U+2605) reads
+/// better for "pinned" but lives only in the emoji font, which eframe does not
+/// enable by default, so it resolves through the system-font fallback or not at
+/// all. These two are in Ubuntu-Light and Hack, so they cannot go blank.
+const PIN_SET: &str = "●";
+const PIN_UNSET: &str = "○";
+/// U+00D7, carried by both bundled faces. The heavy multiplication sign this
+/// used to use (U+2715) has the same fallback-only problem as the star.
+const CLOSE_GLYPH: &str = "×";
+
+/// How long a changed setting waits for the disk. A slider reports every frame
+/// it moves and each save rewrites and fsyncs the file, so the write happens
+/// once the value stops moving.
+const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(600);
+/// How often the Accessibility grant is re-read while a window is open.
+const AX_PROBE_INTERVAL: Duration = Duration::from_millis(700);
+
+/// Which of the two things the one window is showing.
+///
+/// Settings is this window in a different mode rather than a second viewport:
+/// it inherits the focus capture and the focus return that already work, and
+/// there is no second window to leave behind on screen when something else
+/// takes focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    List,
+    Settings,
+}
+
+/// What a row's pin column shows. Pure, so the thing that regressed — a mark
+/// that is blank in both states — is testable without a window.
+fn pin_glyph(pinned: bool) -> &'static str {
+    if pinned {
+        PIN_SET
+    } else {
+        PIN_UNSET
+    }
+}
+
+/// Whether "the frontmost application" is really the other Mac.
+///
+/// With Universal Control, parking the pointer on the second machine makes
+/// macOS report the sharing agent as the frontmost application here — measured
+/// on this setup: `ui: shown · 7 entries · target 'Universal Control' (pid
+/// 882)`. It is not an app anyone is working in, so there is nothing on this
+/// Mac to paste into and no window to hand focus back to. Treating it as a
+/// paste target would send Cmd+V to a machine-sharing agent, and treating it as
+/// a focus target would pull focus back to some unrelated app.
+fn is_remote_input_agent(app: &FrontApp) -> bool {
+    app.name == "Universal Control"
+}
+
+/// Whole percent, which is the only precision the control offers.
+fn percent(opacity: f32) -> i32 {
+    (opacity.clamp(0.0, 1.0) * 100.0).round() as i32
+}
+
+/// The colours both modes draw with. Shared rather than repeated: two copies
+/// of a palette drift, and the mode a user sees least is the one that drifts
+/// unnoticed.
+struct Palette {
+    background: egui::Color32,
+    border: egui::Color32,
+    highlight: egui::Color32,
+    warning: egui::Color32,
+}
+
+fn palette(ctx: &egui::Context) -> Palette {
+    let warning = egui::Color32::from_rgb(214, 140, 40);
+    if ctx.theme() == egui::Theme::Dark {
+        Palette {
+            background: egui::Color32::from_rgb(28, 28, 30),
+            border: egui::Color32::from_rgb(58, 58, 62),
+            highlight: egui::Color32::from_rgb(50, 62, 82),
+            warning,
+        }
+    } else {
+        Palette {
+            background: egui::Color32::from_rgb(248, 248, 250),
+            border: egui::Color32::from_rgb(206, 206, 212),
+            highlight: egui::Color32::from_rgb(212, 228, 250),
+            warning,
+        }
+    }
+}
 
 /// The keys this window acts on, read and consumed from the frame's input.
 ///
@@ -75,7 +167,16 @@ enum Fix {
     RestoreAlpha,
 }
 
-fn visibility_fix(shown: bool, alpha_hidden: bool, state: Option<macos::OwnWindow>) -> Fix {
+/// `first_show_pending` says the alpha has been dropped deliberately, ahead of
+/// the show eframe performs on its first painted frame. While that show is
+/// still to come the transparency must be left alone: putting the alpha back
+/// is exactly the frame that flashes the panel in at launch.
+fn visibility_fix(
+    shown: bool,
+    alpha_hidden: bool,
+    first_show_pending: bool,
+    state: Option<macos::OwnWindow>,
+) -> Fix {
     if shown {
         return Fix::None;
     }
@@ -83,6 +184,9 @@ fn visibility_fix(shown: bool, alpha_hidden: bool, state: Option<macos::OwnWindo
         return Fix::None;
     };
     if !state.visible {
+        if first_show_pending {
+            return Fix::None;
+        }
         return if state.alpha != 1.0 {
             Fix::RestoreAlpha
         } else {
@@ -124,6 +228,9 @@ pub struct Ui {
     /// app to paste into.
     previous: Option<FrontApp>,
     ax_trusted: bool,
+    /// When the Accessibility grant was last re-read. macOS answers from tccd
+    /// on every call, so this is only rate limiting, not a cache.
+    ax_probe_at: Option<Instant>,
     allow_close: bool,
     /// Whether the window is currently on screen. Keyboard shortcuts are only
     /// acted on while it is, because while hidden egui hands back the input
@@ -132,11 +239,26 @@ pub struct Ui {
     /// Set once the window's alpha has been dropped to hide a window the window
     /// server was about to show. See `reconcile_visibility`.
     alpha_hidden: bool,
+    /// The alpha has been dropped ahead of the show eframe performs on its
+    /// first painted frame, and that show has not happened yet. While it is
+    /// set, the transparency is deliberate and must not be undone.
+    first_show_pending: bool,
     cache: Option<(u64, String, Vec<Row>)>,
     notice_shown: Option<(String, Instant)>,
     /// `--show` asked for the panel on the first frame, when there has been no
     /// hotkey or tray click to open it. Applied once and cleared.
     start_shown: bool,
+    /// `--settings` asked for that window on the first frame instead.
+    start_settings: bool,
+    mode: Mode,
+    /// Where config.json lives. Settings are written from here, because a
+    /// setting that is not remembered is not a setting.
+    dir: PathBuf,
+    /// Whether the login item is enabled, as launchd last reported it. `None`
+    /// when it cannot be read, or when there is no login item installed.
+    startup_enabled: Option<bool>,
+    /// When a setting last changed. See `CONFIG_SAVE_DELAY`.
+    config_dirty_since: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -156,7 +278,9 @@ impl Ui {
         hotkey_manager: GlobalHotKeyManager,
         hotkey_id: u32,
         hotkey_note: Option<String>,
+        dir: PathBuf,
         start_shown: bool,
+        start_settings: bool,
     ) -> Self {
         let ax_trusted = macos::ax_trusted();
         if config.paste_on_select && !ax_trusted {
@@ -165,6 +289,14 @@ impl Ui {
                  the entry is copied and the window closes, but Cmd+V is not sent"
             );
         }
+        // eframe shows the window itself once it has painted a frame, whatever
+        // `with_visible(false)` asked for ("we keep hidden until we've painted
+        // something"), so a menu-bar app that has never been opened flashes on
+        // screen at startup. Dropping the alpha first makes the frame it shows
+        // fully transparent. App::new can run before the window exists, so the
+        // first `logic` pass retries when this returns false.
+        let first_show_pending = !start_shown;
+        let alpha_hidden = first_show_pending && macos::own_window_set_alpha(0.0);
         Self {
             core,
             sync_state,
@@ -179,12 +311,19 @@ impl Ui {
             scroll_to: None,
             previous: None,
             ax_trusted,
+            ax_probe_at: None,
             allow_close: false,
             shown: false,
-            alpha_hidden: false,
+            alpha_hidden,
+            first_show_pending,
             cache: None,
             notice_shown: None,
             start_shown,
+            start_settings,
+            mode: Mode::List,
+            dir,
+            startup_enabled: None,
+            config_dirty_since: None,
         }
     }
 
@@ -224,12 +363,21 @@ impl Ui {
             .unwrap_or_default()
     }
 
-    fn show(&mut self, ctx: &egui::Context) {
+    fn show(&mut self, ctx: &egui::Context, mode: Mode) {
         // Capture who was in front BEFORE we take focus, because that is the
         // app a chosen entry should be pasted into, and the app focus has to
         // go back to afterwards.
         let me = std::process::id() as i32;
         let captured = match macos::frontmost_app() {
+            Some(front) if is_remote_input_agent(&front) => {
+                crate::logln!(
+                    "ui: frontmost is {} · the pointer is on the other Mac, so there is \
+                     no paste target and no focus to return here",
+                    front.name
+                );
+                self.previous = None;
+                false
+            }
             Some(front) if front.pid != me => {
                 self.previous = Some(front);
                 true
@@ -239,12 +387,19 @@ impl Ui {
             // target we recorded earlier rather than overwriting it with us.
             _ => false,
         };
-        self.filter.clear();
-        self.selected = 0;
-        self.scroll_to = Some(0);
-        self.focus_filter = true;
+        self.mode = mode;
+        // The list starts from an empty filter with the keyboard in it.
+        // Settings is not a list, and must not take focus into a field it is
+        // not showing.
+        if mode == Mode::List {
+            self.enter_list_state();
+        } else {
+            self.refresh_startup();
+        }
         self.ax_trusted = macos::ax_trusted();
         self.shown = true;
+        // The show this alpha was dropped for is happening now.
+        self.first_show_pending = false;
         // Logged because the panel is otherwise invisible to every instrument
         // outside this process: nothing can tell whether the hotkey fired, and
         // a global hotkey that silently does nothing looks exactly like one
@@ -255,17 +410,17 @@ impl Ui {
         // otherwise see it.
         match (&self.previous, captured) {
             (Some(t), true) => crate::logln!(
-                "ui: shown · {entries} entries · target '{}' (pid {})",
+                "ui: shown ({mode:?}) · {entries} entries · target '{}' (pid {})",
                 t.name,
                 t.pid
             ),
             (Some(t), false) => crate::logln!(
-                "ui: shown · {entries} entries · target '{}' (pid {}, kept from earlier)",
+                "ui: shown ({mode:?}) · {entries} entries · target '{}' (pid {}, kept from earlier)",
                 t.name,
                 t.pid
             ),
             (None, _) => {
-                crate::logln!("ui: shown · {entries} entries · no target application")
+                crate::logln!("ui: shown ({mode:?}) · {entries} entries · no target application")
             }
         }
         // Whether a paste is even possible, said at the moment it matters.
@@ -299,9 +454,24 @@ impl Ui {
             None => crate::logln!("ui: no screen to centre on, leaving the window where it is"),
         }
 
-        // A window hidden with alpha 0 must be opaque again before it is
-        // shown, or the panel comes back invisible and looks like a hang.
-        macos::own_window_set_alpha(1.0);
+        // A window hidden with alpha 0 must be made visible again before it is
+        // shown, or the panel comes back invisible and looks like a hang — but
+        // at the opacity that was chosen, never at solid. Ordering the window
+        // out resets the alpha, so this is re-applied on every show rather
+        // than once at startup.
+        self.apply_opacity();
+        // Settings is a window, so it gets a window's title bar and the traffic
+        // lights that come with it. The list stays frameless: it is a launcher
+        // at the end of a keystroke, and a title bar there costs a row of
+        // entries to say a name nobody needs.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(mode == Mode::Settings));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            match mode {
+                Mode::List => macos::WINDOW_TITLE,
+                Mode::Settings => "clint settings",
+            }
+            .to_string(),
+        ));
         self.alpha_hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -309,11 +479,30 @@ impl Ui {
         ctx.request_repaint();
     }
 
+    /// The window's alpha, which depends on which of the two things it is
+    /// showing.
+    ///
+    /// The list is the translucent panel. Settings is an ordinary window and is
+    /// drawn solid — a settings pane you can read the document through is a
+    /// panel somebody did not finish, and it makes small text hard to read.
+    fn apply_opacity(&self) {
+        let alpha = match self.mode {
+            Mode::List => self.config.opacity as f64,
+            Mode::Settings => 1.0,
+        };
+        macos::own_window_set_alpha(alpha);
+    }
+
     fn hide(&mut self, ctx: &egui::Context) {
         if self.shown {
             crate::logln!("ui: hidden");
         }
         self.shown = false;
+        // A setting changed a moment before the panel closed may still be
+        // waiting out its delay, and the file is the only copy that survives.
+        if self.config_dirty_since.is_some() {
+            self.save_config();
+        }
         self.flush();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -328,6 +517,11 @@ impl Ui {
     /// key, Escape included, is gated on that belief. It looks like a window
     /// that cannot be closed.
     ///
+    /// At startup the same leak is prevented rather than corrected: the alpha
+    /// is dropped in `new` (or on the first pass here) so the frame eframe
+    /// shows is transparent, and `first_show_pending` keeps that drop from
+    /// being undone before the show it is waiting for.
+    ///
     /// The correction is two steps because it has to be: drop the alpha first
     /// (before the frame that follows gets painted, so the show cannot flash),
     /// then order the window out on the next pass. After that this is a
@@ -335,9 +529,17 @@ impl Ui {
     /// correction if reality ever disagrees again, which is what makes a
     /// regression here visible instead of silent.
     fn reconcile_visibility(&mut self, ctx: &egui::Context) {
+        // The alpha has to be down before eframe's own first show, and
+        // `App::new` may run before the window exists to drop it on. `logic`
+        // runs before the frame is painted, so retrying here is still early
+        // enough to be ahead of that show.
+        if self.first_show_pending && !self.shown && !self.alpha_hidden {
+            self.alpha_hidden = macos::own_window_set_alpha(0.0);
+        }
         let fix = visibility_fix(
             self.shown,
             self.alpha_hidden,
+            self.first_show_pending,
             macos::own_window_state(),
         );
         match fix {
@@ -364,6 +566,9 @@ impl Ui {
                 macos::own_window_order_out();
                 macos::own_window_set_alpha(1.0);
                 self.alpha_hidden = false;
+                // Whatever show was pending has now happened — transparently
+                // and unseen, which is the whole point.
+                self.first_show_pending = false;
             }
             Fix::RestoreAlpha => {
                 macos::own_window_set_alpha(1.0);
@@ -400,6 +605,55 @@ impl Ui {
     fn flush(&mut self) {
         if let Ok(mut core) = self.core.lock() {
             core.flush(Instant::now());
+        }
+    }
+
+    /// Put the list back to the state a fresh showing starts in.
+    fn enter_list_state(&mut self) {
+        self.filter.clear();
+        self.selected = 0;
+        self.scroll_to = Some(0);
+        self.focus_filter = true;
+    }
+
+    /// Re-read whether the login item is enabled.
+    ///
+    /// `None` covers both "no login item installed" and "launchd did not
+    /// answer", and the settings row says which: a checkbox that cannot take
+    /// effect must not look like one that can.
+    fn refresh_startup(&mut self) {
+        self.startup_enabled = if startup::is_installed() {
+            startup::is_enabled()
+        } else {
+            None
+        };
+    }
+
+    /// A setting changed. The write waits out `CONFIG_SAVE_DELAY` so a slider
+    /// being dragged rewrites the file once, not sixty times a second.
+    fn mark_config_dirty(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn save_config(&mut self) {
+        self.config_dirty_since = None;
+        if let Err(e) = config::save(&self.dir, &self.config) {
+            let text = format!("could not save settings: {e}");
+            crate::logln!("ui: {text}");
+            self.notice_shown = Some((text, Instant::now()));
+        }
+    }
+
+    /// Write a pending change once it has stopped moving.
+    fn save_config_if_settled(&mut self, ctx: &egui::Context) {
+        match self.config_dirty_since {
+            Some(since) if since.elapsed() >= CONFIG_SAVE_DELAY => self.save_config(),
+            Some(_) => {
+                // Keep the frame loop turning, so the write does not have to
+                // wait for an unrelated event to arrive.
+                ctx.request_repaint_after(CONFIG_SAVE_DELAY);
+            }
+            None => {}
         }
     }
 
@@ -445,6 +699,9 @@ impl Ui {
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
+        if self.config_dirty_since.is_some() {
+            self.save_config();
+        }
         self.flush();
         self.allow_close = true;
         self.shown = false;
@@ -453,6 +710,20 @@ impl Ui {
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let keys = Keys::take(ctx);
+
+        // Escape and Quit work in both modes. Everything below acts on the
+        // list, and would otherwise act on one the window is not showing.
+        if keys.escape {
+            self.dismiss(ctx);
+            return;
+        }
+        if keys.quit {
+            self.quit(ctx);
+            return;
+        }
+        if self.mode != Mode::List {
+            return;
+        }
 
         let count = self.rows().len();
         // A filter that shrinks the list, or an eviction that removes the
@@ -474,9 +745,6 @@ impl Ui {
                 self.choose(ctx, index);
             }
         }
-        if keys.escape {
-            self.dismiss(ctx);
-        }
         if keys.delete {
             if let Some(row) = self.rows().get(self.selected).cloned() {
                 if let Ok(mut core) = self.core.lock() {
@@ -492,8 +760,46 @@ impl Ui {
                 }
             }
         }
-        if keys.quit {
-            self.quit(ctx);
+    }
+
+    /// Keep `ax_trusted` saying what macOS says.
+    ///
+    /// Nothing here is cached by us: `ax_trusted()` asks tccd on every call, so
+    /// a grant made a second ago is already visible. What was wrong was WHEN we
+    /// asked — only on show — so granting permission while the window was open
+    /// changed nothing on screen and read as "it needs a restart". Measured
+    /// 2026-12-01: the user granted, pressed the hotkey repeatedly, and every
+    /// attempt logged "auto-paste blocked" while the pane showed the toggle on.
+    /// (The grant really had failed there, for a different reason — the stored
+    /// code requirement stopped matching the binary — but a stale banner is
+    /// indistinguishable from a stale permission, so both had to be fixed.)
+    fn poll_accessibility(&mut self) {
+        if !self.shown {
+            return;
+        }
+        if let Some(at) = self.ax_probe_at {
+            if at.elapsed() < AX_PROBE_INTERVAL {
+                return;
+            }
+        }
+        self.ax_probe_at = Some(Instant::now());
+        let trusted = macos::ax_trusted();
+        if trusted == self.ax_trusted {
+            return;
+        }
+        crate::logln!(
+            "accessibility: now {}",
+            if trusted { "granted" } else { "revoked" }
+        );
+        self.ax_trusted = trusted;
+        if trusted {
+            // A refusal recorded before the grant is no longer news, and
+            // leaving it up contradicts the banner that has just cleared.
+            if let Some((text, _)) = &self.notice_shown {
+                if text.contains("Accessibility") {
+                    self.notice_shown = None;
+                }
+            }
         }
     }
 
@@ -504,37 +810,36 @@ impl Ui {
                 ..
             } = event
             {
-                crate::logln!("ui: tray click");
-                self.show(ctx);
+                // The menu-bar icon is the way in to the app's own settings:
+                // the hotkey is the frequent action and keeps the list, and
+                // settings opens onto the list in one more click.
+                crate::logln!("ui: tray click · settings");
+                self.show(ctx, Mode::Settings);
             }
         }
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.id() == self.hotkey_id && event.state() == HotKeyState::Pressed {
-                crate::logln!("ui: hotkey pressed");
-                self.show(ctx);
+                crate::logln!("ui: hotkey pressed · list");
+                self.show(ctx, Mode::List);
             }
         }
     }
 
     fn draw(&mut self, root: &mut egui::Ui) {
+        match self.mode {
+            Mode::List => self.draw_list(root),
+            Mode::Settings => self.draw_settings(root),
+        }
+    }
+
+    fn draw_list(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
-        let dark = ctx.theme() == egui::Theme::Dark;
-        let background = if dark {
-            egui::Color32::from_rgb(28, 28, 30)
-        } else {
-            egui::Color32::from_rgb(248, 248, 250)
-        };
-        let border = if dark {
-            egui::Color32::from_rgb(58, 58, 62)
-        } else {
-            egui::Color32::from_rgb(206, 206, 212)
-        };
-        let highlight = if dark {
-            egui::Color32::from_rgb(50, 62, 82)
-        } else {
-            egui::Color32::from_rgb(212, 228, 250)
-        };
-        let warning = egui::Color32::from_rgb(214, 140, 40);
+        let Palette {
+            background,
+            border,
+            highlight,
+            warning,
+        } = palette(&ctx);
 
         let mut activated: Option<usize> = None;
         let mut pin_toggle: Option<(usize, bool)> = None;
@@ -565,13 +870,21 @@ impl Ui {
                     // Escape hides the panel, but a window with no visible way
                     // out is one dropped keystroke away from looking stuck —
                     // and a stuck-looking window is exactly what a leaked one
-                    // looked like. The field is sized explicitly rather than
-                    // left to fill, so the button cannot be pushed off the row.
+                    // looked like.
+                    //
+                    // On the LEFT: the panel is frameless, so this is the only
+                    // close control it has, and a Mac user reaches for the
+                    // top-left corner without looking.
                     let height = ui.spacing().interact_size.y;
-                    let close_width = 24.0;
-                    let field_width =
-                        (ui.available_width() - close_width - ui.spacing().item_spacing.x)
-                            .max(60.0);
+                    let close_width = 26.0;
+                    if ui
+                        .add_sized([close_width, height], egui::Button::new(CLOSE_GLYPH))
+                        .on_hover_text("close · Esc")
+                        .clicked()
+                    {
+                        self.hide(ui.ctx());
+                    }
+                    let field_width = ui.available_width().max(60.0);
                     let response = ui.add_sized(
                         [field_width, height],
                         egui::TextEdit::singleline(&mut self.filter)
@@ -580,13 +893,6 @@ impl Ui {
                     if self.focus_filter {
                         response.request_focus();
                         self.focus_filter = false;
-                    }
-                    if ui
-                        .add_sized([close_width, height], egui::Button::new("✕"))
-                        .on_hover_text("close · Esc")
-                        .clicked()
-                    {
-                        self.hide(ui.ctx());
                     }
                 });
             });
@@ -710,11 +1016,25 @@ impl Ui {
                             let selected = position == self.selected;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                let pin = ui.add_sized(
-                                    [SIDE_BUTTON, ROW_HEIGHT],
-                                    egui::Button::new(if row.pinned { "*" } else { " " })
-                                        .frame(false),
-                                );
+                                let mark = if row.pinned {
+                                    egui::RichText::new(pin_glyph(true))
+                                        .size(12.0)
+                                        .color(warning)
+                                } else {
+                                    egui::RichText::new(pin_glyph(false))
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color())
+                                };
+                                let pin = ui
+                                    .add_sized(
+                                        [SIDE_BUTTON, ROW_HEIGHT],
+                                        egui::Button::new(mark).frame(false),
+                                    )
+                                    .on_hover_text(if row.pinned {
+                                        "pinned · click to unpin"
+                                    } else {
+                                        "pin this entry"
+                                    });
                                 if pin.clicked() {
                                     pin_toggle = Some((row.index, !row.pinned));
                                 }
@@ -774,6 +1094,206 @@ impl Ui {
             self.quit(&ctx);
         }
     }
+
+    /// Settings: the same window, showing what the menu-bar icon opens.
+    ///
+    /// Every value is read into a local before the panels are built and
+    /// written back after, because a change made mid-frame would take effect
+    /// against a half-drawn window and egui borrows the widget state for the
+    /// length of the closure.
+    /// The settings window.
+    ///
+    /// A window, not the launcher in a second costume: opaque, with the title
+    /// bar's own controls, and nothing on it that belongs to the clipboard
+    /// list. An earlier version reused the list's furniture — an entry count,
+    /// a sync footer, a "Clipboard history" button — which made a settings pane
+    /// that was mostly a second copy of the thing it configures.
+    fn draw_settings(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let Palette {
+            background,
+            warning,
+            ..
+        } = palette(&ctx);
+
+        let current_opacity = self.config.opacity;
+        let current_paste = self.config.paste_on_select;
+        let startup_enabled = self.startup_enabled;
+        let installed = startup::is_installed();
+        let ax_trusted = self.ax_trusted;
+        let hotkey = self.config.hotkey.clone();
+        let notice = self
+            .notice_shown
+            .as_ref()
+            .filter(|(_, since)| since.elapsed() < NOTICE_LIFETIME)
+            .map(|(text, _)| text.clone());
+
+        let mut opacity = current_opacity;
+        let mut paste_on_select = current_paste;
+        let mut want_login: Option<bool> = None;
+        let mut ask_for_permission = false;
+        let mut quit = false;
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(background)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 12,
+                        bottom: 12,
+                    }),
+            )
+            .show(root, |ui| {
+                ui.label(egui::RichText::new("Panel opacity").size(12.0).strong());
+                ui.add_space(2.0);
+                let mut shown = percent(opacity);
+                if ui
+                    .add(egui::Slider::new(&mut shown, 35..=100).suffix("%"))
+                    .changed()
+                {
+                    opacity = shown as f32 / 100.0;
+                }
+                ui.label(
+                    egui::RichText::new("This window stays solid; the panel is drawn at this.")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                if ui
+                    .checkbox(&mut paste_on_select, "Paste into the previous app")
+                    .changed()
+                {
+                    // Applied below, with the rest.
+                }
+                if paste_on_select {
+                    if ax_trusted {
+                        ui.label(
+                            egui::RichText::new("Accessibility permission granted.")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "macOS has not granted Accessibility, so the entry is copied \
+                                 and the window closes, but Cmd+V is not sent.",
+                            )
+                            .size(11.0)
+                            .color(warning),
+                        );
+                        // The failure this actually is, most of the time: the
+                        // pane lists clint with the switch ON, and it grants
+                        // nothing, because the stored requirement belongs to a
+                        // previous build of the binary. Toggling re-validates
+                        // that same dead requirement, so the switch looks
+                        // responsive and changes nothing. Removing the row is
+                        // the only thing that works.
+                        ui.label(
+                            egui::RichText::new(
+                                "If clint is already listed and switched on there, remove it \
+                                 with − and grant again.",
+                            )
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                        if ui.small_button("Grant…").clicked() {
+                            ask_for_permission = true;
+                        }
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                match startup_enabled {
+                    Some(enabled) => {
+                        let mut run_at_login = enabled;
+                        if ui.checkbox(&mut run_at_login, "Start at login").changed() {
+                            want_login = Some(run_at_login);
+                        }
+                    }
+                    None => {
+                        let mut off = false;
+                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Start at login"));
+                        ui.label(
+                            egui::RichText::new(if installed {
+                                "launchd did not report a state for the login item."
+                            } else {
+                                "No login item installed."
+                            })
+                            .size(11.0)
+                            .color(warning),
+                        );
+                    }
+                }
+
+                if let Some(text) = &notice {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(text).size(11.0).color(warning));
+                }
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{hotkey} opens the panel"))
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Quit clint").clicked() {
+                            quit = true;
+                        }
+                    });
+                });
+            });
+
+        if ask_for_permission {
+            macos::ax_trusted_prompt();
+            macos::open_accessibility_settings();
+            // Re-read immediately: the prompt may be answered without the user
+            // coming back to this window, and waiting for the poll to catch up
+            // is the thing that looked broken.
+            self.ax_trusted = macos::ax_trusted();
+        }
+        if (opacity - current_opacity).abs() > f32::EPSILON {
+            self.config.opacity = opacity;
+            self.mark_config_dirty();
+            // Applied to the panel on its next show, not here: this window is
+            // opaque by design, so there is nothing to preview on it.
+        }
+        if paste_on_select != current_paste {
+            self.config.paste_on_select = paste_on_select;
+            self.ax_trusted = macos::ax_trusted();
+            self.mark_config_dirty();
+        }
+        if let Some(want) = want_login {
+            // Read the state back rather than trusting the write: this is a
+            // launchd flag, and a checkbox that looks changed while the job
+            // still loads at login is worse than one that snaps back.
+            let outcome = startup::set_enabled(want);
+            match &outcome {
+                Ok(()) => crate::logln!(
+                    "ui: start at login {}",
+                    if want { "enabled" } else { "disabled" }
+                ),
+                Err(e) => {
+                    crate::logln!("ui: start at login unchanged: {e}");
+                    self.notice_shown = Some((e.clone(), Instant::now()));
+                }
+            }
+            self.refresh_startup();
+        }
+        if quit {
+            self.quit(&ctx);
+        }
+    }
 }
 
 impl eframe::App for Ui {
@@ -786,10 +1306,18 @@ impl eframe::App for Ui {
         ctx.request_repaint_after(Duration::from_millis(80));
 
         if std::mem::take(&mut self.start_shown) {
-            self.show(ctx);
+            let mode = if std::mem::take(&mut self.start_settings) {
+                Mode::Settings
+            } else {
+                Mode::List
+            };
+            self.show(ctx, mode);
         }
 
+        self.save_config_if_settled(ctx);
+
         self.poll_global_input(ctx);
+        self.poll_accessibility();
         self.reconcile_visibility(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -902,19 +1430,25 @@ mod tests {
     fn a_window_that_leaks_visible_is_taken_back_down() {
         // The leak: on screen, opaque, while this process believes it is hidden.
         assert_eq!(
-            visibility_fix(false, false, own(true, 1.0)),
+            visibility_fix(false, false, false, own(true, 1.0)),
             Fix::MakeInvisible
         );
         // Second pass: already transparent, so it can be ordered out unseen.
-        assert_eq!(visibility_fix(false, true, own(true, 0.0)), Fix::OrderOut);
+        assert_eq!(
+            visibility_fix(false, true, false, own(true, 0.0)),
+            Fix::OrderOut
+        );
     }
 
     #[test]
     fn a_hidden_window_is_left_alone() {
         // Hidden and opaque: the normal state of a menu-bar app.
-        assert_eq!(visibility_fix(false, false, own(false, 1.0)), Fix::None);
+        assert_eq!(
+            visibility_fix(false, false, false, own(false, 1.0)),
+            Fix::None
+        );
         // No window yet, or not on the main thread.
-        assert_eq!(visibility_fix(false, false, None), Fix::None);
+        assert_eq!(visibility_fix(false, false, false, None), Fix::None);
     }
 
     /// A correction that stopped between its two steps leaves the window
@@ -923,9 +1457,66 @@ mod tests {
     #[test]
     fn an_interrupted_correction_is_undone() {
         assert_eq!(
-            visibility_fix(false, true, own(false, 0.0)),
+            visibility_fix(false, true, false, own(false, 0.0)),
             Fix::RestoreAlpha
         );
+    }
+
+    /// The startup flash. eframe shows the window on its first painted frame
+    /// whatever `with_visible(false)` asked for, so the alpha is dropped ahead
+    /// of that show. Restoring it before the show happens is exactly the frame
+    /// that flashes the panel in at launch, so the pending drop must survive
+    /// this pass.
+    #[test]
+    fn the_drop_that_precedes_the_first_show_is_not_undone() {
+        assert_eq!(
+            visibility_fix(false, true, true, own(false, 0.0)),
+            Fix::None
+        );
+        // Once the framework has shown it — transparently — the same pass takes
+        // it back down, unseen.
+        assert_eq!(
+            visibility_fix(false, true, true, own(true, 0.0)),
+            Fix::OrderOut
+        );
+    }
+
+    /// An empty mark is invisible, which is how the pin column looked: nothing
+    /// in the slot, and nothing to say the slot was a control. Distinctness is
+    /// the other half — one mark for both states is the same bug.
+    #[test]
+    fn the_pin_column_marks_both_states() {
+        assert_ne!(pin_glyph(true), pin_glyph(false));
+        for pinned in [true, false] {
+            assert!(!pin_glyph(pinned).trim().is_empty());
+        }
+    }
+
+    /// Seen live, not imagined: with the pointer parked on the other Mac this
+    /// app is reported as the frontmost application, and it must not be taken
+    /// for something a paste could go to.
+    #[test]
+    fn a_machine_sharing_agent_is_not_a_paste_target() {
+        let agent = FrontApp {
+            pid: 882,
+            name: "Universal Control".to_string(),
+        };
+        assert!(is_remote_input_agent(&agent));
+        let chrome = FrontApp {
+            pid: 1058,
+            name: "Google Chrome".to_string(),
+        };
+        assert!(!is_remote_input_agent(&chrome));
+    }
+
+    #[test]
+    fn opacity_is_shown_as_whole_percent() {
+        assert_eq!(percent(0.8), 80);
+        assert_eq!(percent(1.0), 100);
+        assert_eq!(percent(config::OPACITY_FLOOR), 35);
+        // The slider's range and the stored floor are the same number, so a
+        // value the file allows is reachable from the control.
+        assert_eq!(percent(config::OPACITY_FLOOR), 35);
     }
 
     /// While the panel is up, the window server saying "visible" is the correct
@@ -933,8 +1524,11 @@ mod tests {
     /// would hide the window the user is typing into.
     #[test]
     fn a_shown_panel_is_never_touched() {
-        assert_eq!(visibility_fix(true, false, own(true, 1.0)), Fix::None);
-        assert_eq!(visibility_fix(true, true, own(true, 0.0)), Fix::None);
+        assert_eq!(
+            visibility_fix(true, false, false, own(true, 1.0)),
+            Fix::None
+        );
+        assert_eq!(visibility_fix(true, true, false, own(true, 0.0)), Fix::None);
     }
 
     #[test]
