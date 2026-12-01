@@ -24,6 +24,8 @@
 
 set -euo pipefail
 
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
 IDENTITY="clint-dev"
 SIGNING_DIR="$HOME/Library/Application Support/clint/signing"
 KEYCHAIN="$HOME/Library/Keychains/clint-signing.keychain-db"
@@ -95,14 +97,32 @@ verify_trust() {
     return 1
 }
 
+if [ "${1:-}" = "--verify" ]; then
+    if verify_trust; then
+        echo "codesign signs with '$IDENTITY'"
+        exit 0
+    fi
+    echo "codesign cannot sign with '$IDENTITY'" >&2
+    exit 1
+fi
+
 if [ "${1:-}" = "--grant-trust" ]; then
     grant_trust
-    if verify_trust; then
+    # Trust written as root, then tested as root, would test a context no build
+    # ever runs in: the keychain holding the key belongs to the invoking user.
+    # So when sudo is what got us root, verify as that user instead.
+    verified=false
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        sudo -H -u "$SUDO_USER" "$SELF" --verify && verified=true
+    elif verify_trust; then
+        verified=true
+    fi
+    if [ "$verified" = true ]; then
         echo "certificate trusted, and codesign now signs with it"
         exit 0
     fi
-    echo "trust settings were written, but codesign still cannot sign:" >&2
-    echo "  security find-identity -v -p codesigning \"$KEYCHAIN\"" >&2
+    echo "trust settings were written, but codesign still cannot sign." >&2
+    echo "That is now the session/keychain half rather than trust; report it." >&2
     exit 1
 fi
 
