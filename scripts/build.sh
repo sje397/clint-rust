@@ -93,14 +93,26 @@ fi
 # and the switch in the pane could not restore it because toggling re-validates
 # the same stale requirement.
 #
-# Passing an explicit requirement pins the grant to the identifier instead, so
-# a rebuild lands on the same identity and the grant keeps working.
+# MEASURED 2026-12-01 23:30, and this closes off the obvious fix. Signing
+# ad-hoc WITH an explicit requirement —
 #
-# The requirement is passed as -r="..." and NOT -r "...": codesign reads a
-# space-separated argument as a PATH to a file of requirements, so the literal
-# form fails with `designated => identifier "x": No such file or directory` /
-# `invalid requirement specification`. The equals sign is what says "this is
-# the requirement itself".
+#     -r="designated => identifier \"au.com.scottellis.clint\""
+#
+# — does exactly what it claims: SecCodeCopyDesignatedRequirement (the call
+# tccd makes) reports `identifier "au.com.scottellis.clint"` and the code
+# satisfies it. But tccd then refuses to RECORD a permit. The permission
+# dialog appears, System Settings opens, and no row is ever written to the
+# Accessibility list, so there is nothing to switch on. An identifier-only
+# requirement matches any binary that claims the name, so TCC has nothing to
+# trust: the anchor that made a cdhash requirement fragile is the same anchor
+# that made it storable.
+#
+# So an ad-hoc build signs plainly and accepts a re-grant per rebuild. The
+# durable fix is the certificate, whose requirement is identifier + certificate
+# leaf. That path is blocked on codesign being able to SEE the identity, not on
+# trust: `security verify-cert -p codeSign` passes while `codesign --sign
+# clint-dev` reports "no identity found" with the cert and key both present in
+# the signing keychain.
 sign() {
     local id="$1"
     shift
@@ -108,8 +120,7 @@ sign() {
         codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" \
             --timestamp=none --identifier "$id" "$@"
     else
-        codesign --force --sign - --timestamp=none --identifier "$id" \
-            -r="designated => identifier \"$id\"" "$@"
+        codesign --force --sign - --timestamp=none --identifier "$id" "$@"
     fi
 }
 
@@ -153,22 +164,19 @@ if [ "$USE_CERT" = 1 ]; then
         exit 1
     }
 else
-    # Ad-hoc must name the identifier, NOT a cdhash. A cdhash requirement is
-    # invisible in the pane and silently voids the Accessibility grant on the
-    # next rebuild; asserting the identifier here is what keeps that from
-    # creeping back in as a "simplification".
-    echo "$requirement" | grep -q "identifier \"$BUNDLE_ID\"" || {
-        echo "ad-hoc signed, but the requirement does not name the identifier:" >&2
+    # Ad-hoc must be cdhash-anchored, which is the opposite of what this check
+    # said this morning. An identifier-only requirement is stable across
+    # rebuilds but TCC will not store a permit on it, so the app ends up
+    # un-grantable rather than merely fragile — strictly worse. Assert the
+    # anchor, and say plainly that a re-grant is owed.
+    echo "$requirement" | grep -q 'cdhash H' || {
+        echo "ad-hoc signed, but the requirement has no cdhash anchor:" >&2
         echo "$requirement" >&2
+        echo "TCC cannot store a permit for that; use plain --sign -." >&2
         exit 1
     }
-    if echo "$requirement" | grep -q 'cdhash H'; then
-        echo "ad-hoc signature is pinned to a cdhash, which a rebuild invalidates:" >&2
-        echo "$requirement" >&2
-        exit 1
-    fi
-    echo "  ad-hoc signature: the Accessibility grant is bound to $BUNDLE_ID,"
-    echo "  so it survives a rebuild."
+    echo "  ad-hoc signature: cdhash-anchored, so this build needs a fresh"
+    echo "  Accessibility grant before paste-back works."
 fi
 codesign --verify --strict --verbose=1 "$APP" 2>&1 | sed 's/^/  /'
 installed_id="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
