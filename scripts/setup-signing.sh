@@ -66,20 +66,27 @@ TRUST_POLICIES=(basic codeSign)
 # So this one step cannot be automated from an agent, however privileged. It
 # needs a person, once — after which the setting persists in the System keychain
 # and no build ever touches it again.
+#
+# ONE CALL, CARRYING BOTH POLICIES. Each invocation REPLACES the certificate's
+# trust settings rather than adding to them: a basic-then-codeSign loop left
+# CodeSigning alone, and the codeSign-only setting was useless because codesign
+# looks the identity up under the default (X.509 Basic) policy, where it still
+# read CSSMERR_TP_NOT_TRUSTED. Several -p flags in a single invocation are the
+# only way to record both, which also means one authentication prompt.
 grant_trust() {
-    local policy rc=0
+    local args=() policy
     for policy in "${TRUST_POLICIES[@]}"; do
-        if [ "$(id -u)" -eq 0 ]; then
-            security add-trusted-cert -d -r trustRoot -p "$policy" \
-                -k /Library/Keychains/System.keychain \
-                "$SIGNING_DIR/cert.pem" || rc=1
-        else
-            security add-trusted-cert -r trustRoot -p "$policy" \
-                -k "$HOME/Library/Keychains/login.keychain-db" \
-                "$SIGNING_DIR/cert.pem" || rc=1
-        fi
+        args+=(-p "$policy")
     done
-    return "$rc"
+    if [ "$(id -u)" -eq 0 ]; then
+        security add-trusted-cert -d -r trustRoot "${args[@]}" \
+            -k /Library/Keychains/System.keychain \
+            "$SIGNING_DIR/cert.pem"
+    else
+        security add-trusted-cert -r trustRoot "${args[@]}" \
+            -k "$HOME/Library/Keychains/login.keychain-db" \
+            "$SIGNING_DIR/cert.pem"
+    fi
 }
 
 # A trust setting that exists but does not satisfy the lookup looks exactly like
@@ -108,22 +115,12 @@ fi
 
 if [ "${1:-}" = "--grant-trust" ]; then
     grant_trust
-    # Trust written as root, then tested as root, would test a context no build
-    # ever runs in: the keychain holding the key belongs to the invoking user.
-    # So when sudo is what got us root, verify as that user instead.
-    verified=false
-    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-        sudo -H -u "$SUDO_USER" "$SELF" --verify && verified=true
-    elif verify_trust; then
-        verified=true
-    fi
-    if [ "$verified" = true ]; then
-        echo "certificate trusted, and codesign now signs with it"
-        exit 0
-    fi
-    echo "trust settings were written, but codesign still cannot sign." >&2
-    echo "That is now the session/keychain half rather than trust; report it." >&2
-    exit 1
+    # Do NOT sign from here. A verification that reaches for the private key at
+    # the same moment as the trust prompt puts a second dialog on screen, and
+    # the two failures then look identical. Verify separately: --verify.
+    echo "trust settings written for: ${TRUST_POLICIES[*]}"
+    echo "now run: $SELF --verify"
+    exit 0
 fi
 
 identity_exists() {
