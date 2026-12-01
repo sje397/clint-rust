@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Screenshot source for docs/images/panel-filtered.png: the same panel with
+     a filter typed, showing the "(4 shown)" count the status bar adds when the
+     filter narrows the list, and a selected row. Invented clipboard entries.
+     Shares panel.css with panel.html. -->
+<link rel="stylesheet" href="panel.css"></head><body>
+<div class="panel">
+  <div class="top">
+    <div class="close">&times;</div>
+    <div class="field">git</div>
+  </div>
+  <div class="list">
+    <div class="row"><div class="txt">git status --short</div><div class="del">x</div></div>
+    <div class="row sel"><div class="txt">git rebase --interactive --autosquash origin/main</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">git log --all --pretty=format: --name-only | sort -u</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">git push -u origin main</div><div class="del">x</div></div>
+  </div>
+  <div class="bottom">
+    <div class="status"><span>42 entries</span><span>(4 shown)</span><span>&middot; 2 peer(s), 17 sent</span></div>
+  </div>
+</div>
+</body></html>

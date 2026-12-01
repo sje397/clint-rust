@@ -1,0 +1,47 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Screenshot source for docs/images/panel.png. The geometry and colours are
+     taken from src/ui.rs and src/config.rs, not chosen: panel 460x520
+     (window_width/height), ROW_HEIGHT 22, SIDE_BUTTON 18, monospace 12px
+     previews (PREVIEW_CHARS 110, whitespace collapsed), dark palette
+     rgb(28,28,30)/rgb(58,58,62)/rgb(50,62,82), warning rgb(214,140,40),
+     DEFAULT_OPACITY 0.8. The clipboard entries are invented.
+
+     render.sh injects @font-face rules for the fonts egui actually ships
+     (Ubuntu-Light, Hack) so the text matches the app; without them the stack
+     below falls back to something close. -->
+<link rel="stylesheet" href="panel.css"></head><body>
+<div class="panel">
+  <div class="top">
+    <div class="close">&times;</div>
+    <div class="field"><span class="hint">filter clipboard history</span></div>
+  </div>
+  <div class="list">
+    <div class="row"><div class="txt">git rebase --interactive --autosquash origin/main</div><div class="del">x</div></div>
+    <div class="row sel"><div class="txt">curl -sS http://localhost:8080/health | jq -r .status</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">docker compose up -d --build   (never down first: it drops the site while it builds)</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">ssh-add --apple-use-keychain ~/.ssh/id_ed25519</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">SELECT id, created_at FROM events WHERE state = 'pending' ORDER BY created_at DESC LIMIT 20;</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">9f2c41a7e0b83d56c1f4a9b72e6d0c5831a7f4b9</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">The quote came through this morning, so I can start on Monday. Confirming the scope covers</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">rsync -avz --exclude target/ --exclude .git/ ./ host:~/repo/project/</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">export RUST_BACKTRACE=1 RUST_LOG=debug</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">let requirement = codesign::designated_requirement(&amp;path)?;</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">https://docs.rs/egui/latest/egui/struct.Context.html</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">launchctl print gui/501/com.example.app | grep -A3 'last exit'</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">Invoice INV-0142, due 30 June, $1,760.00 incl GST</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">git log --all --pretty=format: --name-only | sort -u</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">Hello, thanks for the call yesterday. Here is the summary of what we agreed.</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">#[cfg(test)] mod tests { use super::*; }</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">brew services restart postgresql@16</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">open -a "System Settings" "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">cargo clippy --all-targets -- -D warnings</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">135.0.7049.115</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">chmod 700 ~/Library/Application\ Support/clint/signing</div><div class="del">x</div></div>
+    <div class="row"><div class="txt">Thanks, will do. Talk Monday.</div><div class="del">x</div></div>
+  </div>
+  <div class="bottom">
+    <div class="status"><span>42 entries</span><span>&middot; 2 peer(s), 17 sent</span><span>&middot; last from 192.168.1.10</span></div>
+  </div>
+</div>
+</body></html>

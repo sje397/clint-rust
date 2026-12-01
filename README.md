@@ -6,6 +6,30 @@ keeping its feature set and its UDP sync protocol, and adding the things a
 clipboard manager is expected to have today: a global hotkey, keyboard
 navigation, filtering, and paste-back.
 
+![The clint panel: clipboard history with a selected entry](docs/images/panel.png)
+
+*The screenshots are mock-ups rendered from the layout constants in
+`src/ui.rs`, with invented clipboard entries. `docs/mockups/render.sh`
+regenerates them.*
+
+## Getting started
+
+Needs macOS, the Xcode command line tools and a Rust toolchain.
+
+    git clone https://github.com/sje397/clint-rust && cd clint-rust
+    ./scripts/setup-signing.sh                # once: a local identity to sign with
+    ./scripts/setup-signing.sh --grant-trust   # once: one system prompt
+    ./scripts/build.sh                        # build, sign, install, start
+
+Then press `cmd+shift+v`. The first paste asks for Accessibility permission;
+until it is granted the entry is copied and the panel closes, without the
+paste. The menu-bar icon opens settings.
+
+`./scripts/build.sh` is the update path too: it rebuilds, re-signs and restarts
+in place, and the Accessibility grant survives because the signature does not
+change identity. Running `cargo build --release` and copying the binary
+yourself does not, and the failure looks like the app ignoring you: see Build.
+
 ## Usage
 
     clint [options]
@@ -43,6 +67,11 @@ Panel
 - Deleting a single entry (Cmd+Backspace, or the × on the row).
 - Red button and Cmd+W mean hide, not quit; quit lives in settings.
 
+![Filtering: four of forty-two entries match, the second is selected](docs/images/panel-filtered.png)
+
+*Type to filter; the status bar reports how many entries match. Enter takes the
+selection: copy, hide, paste.*
+
 Settings
 - An ordinary opaque window in the normal window level, not a panel: it is a
   place you may leave open behind your work. The list is the opposite — a
@@ -52,6 +81,10 @@ Settings
   Accessibility grant with its escape hatches.
 - Asks for Accessibility once at startup when paste-on-select is on and the
   grant is missing, because the degradation is otherwise silent.
+
+![clint settings](docs/images/settings.png)
+
+*Settings is a normal window, not a launcher: it stays where you leave it.*
 
 Paste-back
 - Copies, then synthesises Cmd+V via CGEvent. Requires Accessibility permission

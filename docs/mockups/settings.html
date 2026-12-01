@@ -1,0 +1,69 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Screenshot source for docs/images/settings.png. Layout and strings are
+     from draw_settings in src/ui.rs: inner margin 14/14/12/12, "Panel opacity"
+     12px strong over a 35..100 slider with a % suffix, the solid-window note
+     11px weak, then two separated sections, footer with "{hotkey} opens the
+     panel" 11px weak and a "Quit clint" small button on the right. The window
+     is opaque at the palette background (rgb(28,28,30)) while the panel is
+     translucent. render.sh injects the egui fonts. -->
+<style>
+  html,body { margin:0; width:460px; height:380px; overflow:hidden; }
+  body {
+    background: radial-gradient(120% 90% at 15% 0%, #4a5566 0%, #2b323d 45%, #1b2027 100%);
+    font-family: "Ubuntu-Light", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    font-weight: 300; -webkit-font-smoothing: antialiased;
+  }
+  .win {
+    position:absolute; left:40px; top:40px; width:380px;
+    background:rgb(28,28,30); border:1px solid rgb(58,58,62); border-radius:10px;
+    box-shadow: 0 22px 60px rgba(0,0,0,0.55), 0 2px 8px rgba(0,0,0,0.35);
+    overflow:hidden;
+  }
+  .titlebar {
+    height:28px; display:flex; align-items:center; padding:0 10px; gap:6px;
+    background:rgb(38,38,41); border-bottom:1px solid rgb(58,58,62);
+  }
+  .light { width:11px; height:11px; border-radius:50%; }
+  .r{background:#ff5f57} .y{background:#febc2e} .g{background:#28c840}
+  .title { flex:1; text-align:center; font-size:12px; color:#9a9a9e; margin-right:44px; }
+  .body { padding:12px 14px; }
+  .label { font-size:12px; color:#dcdcdc; font-weight:400; }
+  .slider { display:flex; align-items:center; gap:8px; margin-top:6px; height:20px; }
+  .track { position:relative; flex:1; height:4px; border-radius:2px; background:rgba(255,255,255,0.14); }
+  .track .fill { position:absolute; left:0; top:0; height:4px; width:69%; border-radius:2px; background:#8f8f95; }
+  .track .handle { position:absolute; top:-5px; left:69%; width:14px; height:14px; margin-left:-7px;
+    border-radius:50%; background:#e8e8ea; border:1px solid #5a5a5f; }
+  .value { width:52px; height:20px; border-radius:4px; border:1px solid rgba(255,255,255,0.10);
+    background:rgba(255,255,255,0.04); color:#e6e6e6; font-size:12px;
+    line-height:18px; text-align:center; }
+  .weak { font-size:11px; color:#8f8f94; margin-top:4px; }
+  .sep { height:1px; background:rgb(58,58,62); margin:14px 0 8px 0; }
+  .check { display:flex; align-items:flex-start; gap:7px; font-size:12px; color:#dcdcdc; }
+  .box { flex:0 0 14px; width:14px; height:14px; margin-top:1px; border-radius:3px;
+    background:rgba(255,255,255,0.10); border:1px solid rgba(255,255,255,0.18);
+    color:#e8e8ea; font-size:10px; line-height:13px; text-align:center; }
+  .foot { display:flex; align-items:center; justify-content:space-between; margin-top:16px; }
+  .quit { font-size:11px; color:#dcdcdc; border:1px solid rgba(255,255,255,0.14);
+    background:rgba(255,255,255,0.05); border-radius:4px; padding:2px 8px; }
+</style></head><body>
+<div class="win">
+  <div class="titlebar"><div class="light r"></div><div class="light y"></div><div class="light g"></div>
+    <div class="title">clint settings</div></div>
+  <div class="body">
+    <div class="label">Panel opacity</div>
+    <div class="slider">
+      <div class="track"><div class="fill"></div><div class="handle"></div></div>
+      <div class="value">80%</div>
+    </div>
+    <div class="weak">This window stays solid; the panel is drawn at this.</div>
+    <div class="sep"></div>
+    <div class="check"><div class="box">&#10003;</div><div>Paste into the previous app</div></div>
+    <div class="weak">Accessibility permission granted.</div>
+    <div class="sep"></div>
+    <div class="check"><div class="box">&#10003;</div><div>Start at login</div></div>
+    <div class="foot"><span class="weak" style="margin:0">cmd+shift+v opens the panel</span>
+      <span class="quit">Quit clint</span></div>
+  </div>
+</div>
+</body></html>
