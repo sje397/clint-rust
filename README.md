@@ -15,10 +15,10 @@ regenerates them.*
 ## Getting started
 
 Two routes. [Releases](https://github.com/sje397/clint-rust/releases/latest)
-carry a signed-but-not-notarised `.dmg` — quick, but Gatekeeper will refuse the
-first launch and macOS will say so. Building takes four commands and leaves you
-with a binary you compiled from source you can read; it is the route that does
-not ask you to take anything on trust.
+carry a `.dmg` whose app is signed but not notarised — quick, but Gatekeeper
+will refuse the first launch and macOS will say so. Building takes four commands
+and leaves you with a binary you compiled from source you can read; it is the
+route that does not ask you to take anything on trust.
 
 Needs macOS, the Xcode command line tools and a Rust toolchain.
 
@@ -39,18 +39,35 @@ yourself does not, and the failure looks like the app ignoring you: see Build.
 ## Installing a release build
 
 Releases carry
-[`Clint-0.1.0.dmg`](https://github.com/sje397/clint-rust/releases/latest). Drag Clint to Applications, then:
+[`Clint-0.1.0.dmg`](https://github.com/sje397/clint-rust/releases/latest). Drag
+Clint to `/Applications`, eject the image, then run this against the copy you
+kept:
 
-    xattr -d com.apple.quarantine /Applications/Clint.app
+    xattr -dr com.apple.quarantine /Applications/Clint.app
 
-That line is needed because the build is signed with a local certificate, not an
+That line is needed because the app is signed with a local certificate, not an
 Apple Developer ID, so it is neither notarised nor approved by Apple. Gatekeeper
 refuses it on first launch, and the same build on this machine is reported as
-`rejected origin=clint-dev`. `xattr -d` removes the flag the browser put on the
+`rejected origin=clint-dev`. `xattr -dr` removes the flag the browser put on the
 download; it is the decision System Settings → Privacy & Security → "Open
-Anyway" makes after a refused launch, made without the round trip. The app is
-still a binary nobody has vouched for but me, so if that matters to you, build
-it: the four commands above give you the same thing from source you can read.
+Anyway" makes after a refused launch, made without the round trip.
+
+Two things about that round trip are worth knowing first.
+
+The flag is on the `.dmg`, not on the app inside it, and the copy you drag out
+inherits it. So the command has to name the copy: against the mounted image it
+fails with `Read-only file system`.
+
+And a successful launch of this app looks like nothing happened. It has no
+window and no Dock icon (`LSUIElement`), and if a clint is already running then
+a second launch exits immediately, so "Open Anyway" can work perfectly and leave
+no visible trace at all. Check it instead:
+
+    pgrep -fl Clint.app
+
+The app is still a binary nobody has vouched for but me, so if that matters to
+you, build it: the four commands above give you the same thing from source you
+can read.
 
 The Accessibility grant is unaffected by quarantine. It is recorded against the
 signing identity, unchanged between releases, so a later release does not reset

@@ -84,12 +84,19 @@ FIRST LAUNCH
   Either: System Settings > Privacy & Security, scroll down to Security, and
   choose "Open Anyway" for Clint.
 
-  Or, in Terminal:
+  Or, in Terminal, against the copy you dragged out (not the mounted image,
+  which is read-only):
 
       xattr -dr com.apple.quarantine /Applications/Clint.app
 
   One or the other, once. Every later version you download from the same
   project is signed with the same certificate, so this does not come back.
+
+  Then look for it and you will not find it: Clint has no window and no Dock
+  icon, and if a copy is already running a second launch exits immediately.
+  A launch that worked looks like nothing happening. To check:
+
+      pgrep -fl Clint.app
 
 PERMISSION
 
