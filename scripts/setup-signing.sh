@@ -40,6 +40,42 @@ SIGNING_DIR="${SIGNING_DIR:-$HOME/Library/Application Support/clint/signing}"
 KEYCHAIN="${SIGNING_KEYCHAIN:-$HOME/Library/Keychains/clint-signing.keychain-db}"
 PASSWORD_FILE="$SIGNING_DIR/keychain-password"
 
+# REFUSE TO KEEP SIGNING MATERIAL INSIDE A GIT WORKING TREE.
+#
+# The default location is outside any repo, but SIGNING_DIR is a documented
+# override, and a relative value puts key.pem — the private key — and
+# keychain-password into the source tree, where the next 'git add -A' commits
+# them. An ignore rule is the wrong guard for this: it protects the paths it
+# happens to name, and this one is chosen by the caller.
+#
+# This runs BEFORE the directory is created, so a refused invocation leaves no
+# trace of the path it just rejected. git -C needs a directory that exists, so
+# walk up to the nearest one: the answer is the same, since a missing path
+# inside a work tree has that work tree as its nearest existing ancestor.
+#
+# git may be absent, in which case this passes; a tree that cannot be committed
+# by git is not the risk this is guarding.
+probe="$SIGNING_DIR"
+while [ ! -d "$probe" ] && [ "$probe" != "/" ]; do
+    probe="$(dirname "$probe")"
+done
+
+if toplevel="$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null)"; then
+    cat >&2 <<MSG
+Refusing to continue: SIGNING_DIR is inside a git working tree.
+
+    SIGNING_DIR = $SIGNING_DIR
+    work tree   = $toplevel
+
+This directory would hold key.pem and keychain-password — a private key and the
+password to the keychain holding it. A source tree is the one place they must
+never sit, because one 'git add -A' publishes them, and rotation does not unpublish.
+
+Unset SIGNING_DIR to use the default, or point it somewhere outside any repo.
+MSG
+    exit 1
+fi
+
 umask 077
 mkdir -p "$SIGNING_DIR"
 chmod 700 "$SIGNING_DIR"
