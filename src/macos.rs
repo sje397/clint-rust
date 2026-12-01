@@ -14,7 +14,8 @@ use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
-    NSPasteboard, NSRunningApplication, NSScreen, NSWindow, NSWorkspace,
+    NSFloatingWindowLevel, NSNormalWindowLevel, NSPasteboard, NSRunningApplication, NSScreen,
+    NSWindow, NSWorkspace,
 };
 
 /// The panel's window title, and the only handle on it from outside eframe.
@@ -149,6 +150,27 @@ fn own_window() -> Option<Retained<NSWindow>> {
         .find(|window| window.title().to_string() == WINDOW_TITLE)
 }
 
+/// Drop the panel out of the always-on-top band, or put it back.
+///
+/// The permission dialog is a normal-level window owned by another process
+/// (tccd), so an always-on-top panel draws OVER it. Measured 2026-12-01: the
+/// prompt appeared behind clint's own settings window and read as nothing
+/// happening.
+///
+/// Set directly rather than through `ViewportCommand::WindowLevel`, because
+/// eframe applies viewport commands at the end of the frame, which is after the
+/// dialog is already on screen — the one moment this has to win.
+pub fn set_panel_floating(on: bool) {
+    let Some(window) = own_window() else { return };
+    window.setLevel(if on {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    });
+}
+
+/// What the window server thinks of the panel. `None` outside the main thread,
+/// or before the window exists.
 /// What the window server thinks of the panel. `None` outside the main thread,
 /// or before the window exists.
 ///

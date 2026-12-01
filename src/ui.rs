@@ -45,6 +45,12 @@ const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(600);
 /// How often the Accessibility grant is re-read while a window is open.
 const AX_PROBE_INTERVAL: Duration = Duration::from_millis(700);
 
+/// How long the panel stays out of the always-on-top band while a permission
+/// dialog is up. The dialog is another process's normal-level window, so a
+/// floating panel covers it. Restored as soon as the grant lands, or after this
+/// long if the user answers "Deny" instead and there is no grant to wait for.
+const PROMPT_DEMOTE: Duration = Duration::from_secs(45);
+
 /// Which of the two things the one window is showing.
 ///
 /// Settings is this window in a different mode rather than a second viewport:
@@ -245,6 +251,9 @@ pub struct Ui {
     first_show_pending: bool,
     cache: Option<(u64, String, Vec<Row>)>,
     notice_shown: Option<(String, Instant)>,
+    /// Set while a permission dialog is up and the panel has been dropped out
+    /// of the always-on-top band so the dialog is not hidden behind it.
+    level_demoted: Option<Instant>,
     /// `--show` asked for the panel on the first frame, when there has been no
     /// hotkey or tray click to open it. Applied once and cleared.
     start_shown: bool,
@@ -318,6 +327,7 @@ impl Ui {
             first_show_pending,
             cache: None,
             notice_shown: None,
+            level_demoted: None,
             start_shown,
             start_settings,
             mode: Mode::List,
@@ -803,6 +813,38 @@ impl Ui {
         }
     }
 
+
+    /// Ask macOS for the Accessibility grant — the dialog and nothing else.
+    ///
+    /// The dialog owns its own "Show System Settings" button, so opening the
+    /// pane from here as well answers a question the user has not been asked
+    /// yet, and the pane lands with no clint row in it because clint is not
+    /// enrolled until the dialog has been answered. Measured 2026-12-01: that
+    /// empty pane read as a grant that would not take. The pane is still
+    /// reachable, as its own control, for the case where macOS suppresses the
+    /// dialog after a past refusal.
+    fn request_accessibility(&mut self) {
+        if macos::ax_trusted() {
+            self.ax_trusted = true;
+            return;
+        }
+        macos::set_panel_floating(false);
+        self.level_demoted = Some(Instant::now());
+        macos::ax_trusted_prompt();
+    }
+
+    /// Put the panel back above other windows once the dialog is out of the way.
+    fn restore_window_level(&mut self) {
+        let Some(since) = self.level_demoted else {
+            return;
+        };
+        if !self.ax_trusted && since.elapsed() < PROMPT_DEMOTE {
+            return;
+        }
+        macos::set_panel_floating(true);
+        self.level_demoted = None;
+    }
+
     fn poll_global_input(&mut self, ctx: &egui::Context) {
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
@@ -846,6 +888,11 @@ impl Ui {
         let mut deleted: Option<usize> = None;
         let mut clear_requested = false;
         let mut quit_requested = false;
+        // Permission controls are declared here and acted on after the panel
+        // closes, like the other requests above: they need `&mut self` and the
+        // panel closures hold a borrow of it.
+        let mut grant_requested = false;
+        let mut open_pane_requested = false;
 
         let rows = self.rows();
         let total = self
@@ -966,13 +1013,23 @@ impl Ui {
                                 .color(warning),
                         );
                         if ui.small_button("Grant…").clicked() {
-                            // The prompt is what puts clint in the list; the
-                            // pane on its own is a list clint is not in, so
-                            // opening only that leaves the advice unfollowable.
-                            // Both, because the dialog can be suppressed after
-                            // a past refusal, and the pane is the fallback.
-                            macos::ax_trusted_prompt();
-                            macos::open_accessibility_settings();
+                            // The dialog only. It owns its own "Show System
+                            // Settings" button, and opening the pane from here
+                            // as well answers a question the user has not been
+                            // asked yet — the pane then lands with no row in it,
+                            // because clint is not enrolled until the dialog
+                            // has been answered. Measured 2026-12-01: that
+                            // empty pane read as a grant that would not take.
+                            grant_requested = true;
+                        }
+                        if ui
+                            .small_button("Open Settings")
+                            .on_hover_text(
+                                "For when macOS suppresses the dialog after a past refusal",
+                            )
+                            .clicked()
+                        {
+                            open_pane_requested = true;
                         }
                     });
                 } else if let Some(note) = &self.hotkey_note {
@@ -983,6 +1040,13 @@ impl Ui {
                     }
                 }
             });
+
+        if grant_requested {
+            self.request_accessibility();
+        }
+        if open_pane_requested {
+            macos::open_accessibility_settings();
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -1255,8 +1319,7 @@ impl Ui {
             });
 
         if ask_for_permission {
-            macos::ax_trusted_prompt();
-            macos::open_accessibility_settings();
+            self.request_accessibility();
             // Re-read immediately: the prompt may be answered without the user
             // coming back to this window, and waiting for the poll to catch up
             // is the thing that looked broken.
@@ -1318,6 +1381,7 @@ impl eframe::App for Ui {
 
         self.poll_global_input(ctx);
         self.poll_accessibility();
+        self.restore_window_level();
         self.reconcile_visibility(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
