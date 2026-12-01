@@ -91,8 +91,8 @@ Sync
 
 Two machines, same port, each naming the other as a peer:
 
-    clint --peer 10.0.1.2 --port 34123
-    clint --peer 10.0.1.1 --port 34123
+    clint --peer 192.168.1.11 --port 34123
+    clint --peer 192.168.1.10 --port 34123
 
 This is a trusted-LAN protocol with no authentication: anything that can reach
 the port can write to your clipboard, and anything on the path can read what
@@ -102,7 +102,7 @@ you copy. Bind it to a network you control.
 
     ./scripts/build.sh         # build, sign, install, restart the menu-bar app
     ./scripts/build.sh --no-restart
-    cargo test                 # 102 tests, no GUI required
+    cargo test                 # 109 tests, no GUI required
     cargo clippy --all-targets -- -D warnings
 
 Do not use `cargo build --release` on its own for a build you intend to run.
@@ -132,5 +132,27 @@ found` — which means "not trusted", not "not present". After that, grant
 Accessibility to Clint.app in System Settings; the first panel that asks for a
 paste raises the prompt itself.
 
+The grant is anchored to the certificate, so replacing the certificate
+invalidates it. `setup-signing.sh` reuses an identity that is already there for
+that reason, and `build.sh --adhoc` is the wrong everyday choice: it signs
+without the certificate, which works, but every rebuild then needs the grant
+again. `SIGNING_IDENTITY`, `SIGNING_KEYCHAIN`, `CLINT_BUNDLE_ID` and
+`CLINT_AGENT_LABEL` override the defaults if you want your own names — set the
+bundle identifier *before* granting anything, since it is half of what the
+grant is recorded against.
+
+To remove it:
+
+    launchctl bootout gui/$(id -u)/au.com.scottellis.clint
+    rm -f ~/Library/LaunchAgents/au.com.scottellis.clint.plist
+    rm -rf ~/Applications/Clint.app
+
+Then delete the leftover Clint entry in System Settings → Privacy & Security →
+Accessibility.
+
 macOS only (the pasteboard, hotkey and event-posting layers are all
 platform code behind `src/macos.rs`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

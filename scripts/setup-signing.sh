@@ -1,34 +1,43 @@
 #!/bin/bash
-# One-time: create a self-signed code-signing identity for clint.
+# One-time: create a local self-signed code-signing identity for clint.
 #
 # WHY THIS EXISTS
-# clint is ad-hoc signed by the linker, and macOS TCC records an Accessibility
-# grant against the code's requirement. For ad-hoc code that requirement is the
-# binary's cdhash, so every rebuild silently invalidates the grant while the
-# switch in System Settings stays green. Signing with a certificate makes the
-# requirement "code signed by this certificate", which survives rebuilds.
 #
-# The identity lives in its own keychain rather than the login keychain, with a
-# generated password, so that signing needs neither the login password nor a
-# GUI approval prompt on every build.
+# clint needs the Accessibility grant to paste back. macOS records that grant
+# against the code's "designated requirement", and for an ad-hoc signed binary —
+# which is what the linker produces by default — that requirement is the
+# binary's cdhash, a hash of the build. Every rebuild produces a different one,
+# so the grant stops matching after the next build while the switch in System
+# Settings still reads as on. The grant is not revoked; it just no longer
+# describes the binary in front of it, and nothing tells you. What you notice is
+# that Enter copies and closes but never pastes.
+#
+# Signing with a certificate gives a requirement of "identifier X, signed by
+# certificate leaf Y". Neither changes when the code does, so the grant holds
+# across rebuilds.
+#
+# The identity lives in its own keychain with a generated password, so signing
+# needs neither your login password nor a GUI approval on every build.
 #
 # Two preconditions, checked separately: the identity must EXIST, and its
-# certificate must be TRUSTED for code signing. codesign silently refuses an
-# untrusted one with "no identity found", so a run that checked only existence
-# would report success and leave every build failing.
+# certificate must be TRUSTED for code signing. codesign reports an untrusted
+# certificate as "no identity found" — the same message as a missing one — so a
+# script that checked only for existence would report success and leave every
+# build failing.
 #
-# Trust needs user interaction, which a process without a GUI session cannot
-# give, so that one step may have to be run by hand: --grant-trust.
+# Trust needs a person. The admin trust-settings right is granted to entitled
+# processes or by authenticating as an administrator, so it cannot be automated.
+# It happens once, and the setting persists.
 #
-# Idempotent.
+# Idempotent: run it as often as you like.
 
 set -euo pipefail
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-IDENTITY="clint-dev"
-SIGNING_DIR="$HOME/Library/Application Support/clint/signing"
-KEYCHAIN="$HOME/Library/Keychains/clint-signing.keychain-db"
+IDENTITY="${SIGNING_IDENTITY:-clint-dev}"
+SIGNING_DIR="${SIGNING_DIR:-$HOME/Library/Application Support/clint/signing}"
+KEYCHAIN="${SIGNING_KEYCHAIN:-$HOME/Library/Keychains/clint-signing.keychain-db}"
 PASSWORD_FILE="$SIGNING_DIR/keychain-password"
 
 umask 077
@@ -37,42 +46,36 @@ chmod 700 "$SIGNING_DIR"
 
 # ONE POLICY PER INVOCATION, AND THE SPELLINGS ARE NOT INTERCHANGEABLE.
 #
-# Measured 2026-12-01: a single `add-trusted-cert -p basic -p codesigning -p
-# sys-default` stores exactly ONE policy. The exported trust settings held
-# basicX509 alone, so two thirds of the intent was dropped without an error, and
-# every later run "fixed" trust by overwriting the one policy that was there.
+# `add-trusted-cert -p basic -p codesigning -p sys-default` in a single call
+# stores exactly ONE policy — the last one it understands — and reports no
+# error. Two thirds of the intent is silently dropped.
 #
 # The names differ per command as well: `find-identity` takes `codesigning`,
 # `add-trusted-cert` takes `codeSign`, and `sys-default` is a find-identity
-# policy with no add-trusted-cert equivalent. The previous list mixed the two
-# vocabularies, so what it wrote could not match what codesign looks for.
+# policy with no add-trusted-cert equivalent. Mixing the two vocabularies
+# produces a trust setting that codesign cannot find.
 #
-# Both policies are needed. codesign asks for the identity under the code
+# Both policies are needed. codesign looks the identity up under the code
 # signing policy, and evaluating that policy chains to basic trust; with either
-# one missing the lookup fails and codesign reports "no identity found" — a
-# message about a missing key that is actually a missing trust setting.
+# one missing the lookup fails and codesign answers "no identity found" — a
+# message about a missing key that is really a missing trust setting.
 TRUST_POLICIES=(basic codeSign)
 
 # WHO MAY WRITE THIS IS FIXED BY THE OS, NOT BY THE SESSION.
 #
 # `security authorizationdb read com.apple.trust-settings.admin` returns the
 # rule ["entitled", "authenticate-admin"]: an Apple-entitled process, or a human
-# typing an admin password. Root does not satisfy it. Measured tonight, both
-# ways: as root via sudo it answers "The authorization was denied since no user
-# interaction was possible", and run as root INSIDE the GUI session it puts a
-# dialog on screen and blocks. The user domain is gated the same way
-# ("entitled-session-owner-or-authenticate-session-owner").
-#
-# So this one step cannot be automated from an agent, however privileged. It
-# needs a person, once — after which the setting persists in the System keychain
-# and no build ever touches it again.
+# typing an admin password. Root does not satisfy it. So this one step needs a
+# person, once — after which the setting lives in the keychain and no build ever
+# touches it again.
 #
 # ONE CALL, CARRYING BOTH POLICIES. Each invocation REPLACES the certificate's
-# trust settings rather than adding to them: a basic-then-codeSign loop left
-# CodeSigning alone, and the codeSign-only setting was useless because codesign
+# trust settings rather than adding to them: a basic-then-codeSign loop leaves
+# CodeSigning alone, and the codeSign-only setting is useless because codesign
 # looks the identity up under the default (X.509 Basic) policy, where it still
-# read CSSMERR_TP_NOT_TRUSTED. Several -p flags in a single invocation are the
-# only way to record both, which also means one authentication prompt.
+# reads CSSMERR_TP_NOT_TRUSTED. Several -p flags in a single invocation are the
+# only way to record both, which also means one authentication prompt instead of
+# two.
 grant_trust() {
     local args=() policy
     for policy in "${TRUST_POLICIES[@]}"; do
@@ -91,7 +94,7 @@ grant_trust() {
 
 # A trust setting that exists but does not satisfy the lookup looks exactly like
 # success from here, so the only honest report is a signature. This is the check
-# that would have caught the single-policy bug on the first run.
+# that catches the single-policy bug on the first run.
 verify_trust() {
     local probe
     probe="$(mktemp -t clintprobe)"
@@ -104,31 +107,119 @@ verify_trust() {
     return 1
 }
 
+identity_exists() {
+    security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$IDENTITY\""
+}
+
+# Two different faults end in "codesign cannot sign", and they need different
+# answers: a certificate that is not trusted, and a session that cannot see the
+# keychain holding it. Both produce the identical message.
+#
+# find-identity reads the keychain BY PATH and finds the identity; codesign looks
+# it up through the SESSION's keychain search list. A session whose list lacks
+# the signing keychain — ssh, a launchd job outside the user's GUI session, a
+# build runner — fails exactly as an untrusted certificate does. Being told to
+# re-trust a certificate that is already trusted sends you round a loop that
+# cannot terminate.
+#
+# Nothing is printed about trust until this has been ruled out.
+explain_failure() {
+    if identity_exists && ! security list-keychains 2>/dev/null | grep -qF "$KEYCHAIN"; then
+        cat >&2 <<MSG
+
+The identity is present and valid, but this session cannot see its keychain, so
+codesign answers "no identity found" whatever the certificate's trust settings
+say. codesign searches the keychains on the session's search list; find-identity
+does not, which is why the two disagree.
+
+The search list for this session:
+$(security list-keychains 2>&1 | sed 's/^/  /')
+
+Run this from a Terminal window in the logged-in GUI session, as the user who
+owns the keychain. An ssh session, a cron job, or a process started by a system
+daemon usually has a search list without it.
+
+MSG
+        exit 3
+    fi
+
+    cat >&2 <<MSG
+
+The certificate exists but codesign will not use it, because it is not trusted
+for code signing yet. That needs a person, and no script can supply it: the
+admin trust-settings right is gated on "entitled" or "authenticate-admin", so
+root does not bypass it.
+
+Run this in your own Terminal window. It raises one approval prompt per policy
+(two); the certificate is valid for 10 years, so it is a one-time cost:
+
+    $PWD/scripts/setup-signing.sh --grant-trust
+
+Under sudo it writes the setting system-wide, into the System keychain rather
+than your login keychain:
+
+    sudo $PWD/scripts/setup-signing.sh --grant-trust
+
+MSG
+    exit 2
+}
+
 if [ "${1:-}" = "--verify" ]; then
     if verify_trust; then
         echo "codesign signs with '$IDENTITY'"
         exit 0
     fi
     echo "codesign cannot sign with '$IDENTITY'" >&2
-    exit 1
+    explain_failure
 fi
+
 
 if [ "${1:-}" = "--grant-trust" ]; then
     grant_trust
     # Do NOT sign from here. A verification that reaches for the private key at
     # the same moment as the trust prompt puts a second dialog on screen, and
-    # the two failures then look identical. Verify separately: --verify.
+    # the two failures then look identical. Verify separately with --verify.
     echo "trust settings written for: ${TRUST_POLICIES[*]}"
     echo "now run: $SELF --verify"
     exit 0
 fi
 
-identity_exists() {
-    security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$IDENTITY\""
-}
+if [ "${1:-}" = "--show" ]; then
+    echo "identity:  $IDENTITY"
+    echo "keychain:  $KEYCHAIN"
+    echo "materials: $SIGNING_DIR"
+    security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true
+    exit 0
+fi
 
 if identity_exists; then
     echo "signing identity '$IDENTITY' already present in $KEYCHAIN"
+elif [ -f "$SIGNING_DIR/cert.pem" ]; then
+    # The materials are there but the keychain does not hold the identity — a
+    # fresh keychain, a restore, or an import that failed. Re-import the
+    # EXISTING certificate rather than generating a new one, because a new
+    # certificate has a new leaf hash and every grant already recorded is
+    # anchored to the old one.
+    echo "re-importing the existing certificate into $KEYCHAIN"
+    [ -f "$PASSWORD_FILE" ] || {
+        echo "no password file at $PASSWORD_FILE, so the keychain cannot be opened" >&2
+        exit 1
+    }
+    PASSWORD="$(cat "$PASSWORD_FILE")"
+    /usr/bin/openssl pkcs12 -export \
+        -inkey "$SIGNING_DIR/key.pem" -in "$SIGNING_DIR/cert.pem" \
+        -name "$IDENTITY" -out "$SIGNING_DIR/identity.p12" \
+        -passout "pass:$PASSWORD" 2>/dev/null
+    chmod 600 "$SIGNING_DIR/identity.p12"
+    [ -f "$KEYCHAIN" ] || security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+    security set-keychain-settings "$KEYCHAIN"
+    security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+    security import "$SIGNING_DIR/identity.p12" -k "$KEYCHAIN" -P "$PASSWORD" \
+        -T /usr/bin/codesign -A >/dev/null
+    security set-key-partition-list -S apple-tool:,apple:,codesign: \
+        -s -k "$PASSWORD" "$KEYCHAIN" >/dev/null
+    rm -f "$SIGNING_DIR/identity.p12"
+    identity_exists || { echo "the keychain still does not report the identity" >&2; exit 1; }
 else
     if [ ! -f "$PASSWORD_FILE" ]; then
         /usr/bin/openssl rand -hex 24 > "$PASSWORD_FILE"
@@ -136,16 +227,16 @@ else
     fi
     PASSWORD="$(cat "$PASSWORD_FILE")"
 
-    # LibreSSL ships with macOS and OpenSSL 3 is on PATH here, so the
-    # extensions go in a config file rather than through -addext, which
-    # LibreSSL does not support.
-    cat > "$SIGNING_DIR/openssl.cnf" <<'EOF'
+    # LibreSSL ships with macOS and OpenSSL 3 is often on PATH, so the
+    # extensions go in a config file rather than through -addext, which LibreSSL
+    # does not support.
+    cat > "$SIGNING_DIR/openssl.cnf" <<EOF
 [req]
 distinguished_name = dn
 x509_extensions = ext
 prompt = no
 [dn]
-CN = clint-dev
+CN = $IDENTITY
 [ext]
 basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature
@@ -202,25 +293,4 @@ if grant_trust 2>/dev/null && verify_trust; then
     exit 0
 fi
 
-cat <<MSG
-
-The certificate exists but codesign will not use it, because it is not trusted
-for code signing yet. That needs your approval, and no agent can supply it: the
-admin trust-settings right is gated on "entitled" or "authenticate-admin", so
-root does not bypass it.
-
-Run this in your OWN Terminal window. It raises one approval prompt per policy
-(two), and it is a 10-year certificate, so it is a one-time cost:
-
-    $PWD/scripts/setup-signing.sh --grant-trust
-
-Run it under sudo to write the setting system-wide, in the System keychain
-rather than your login keychain:
-
-    sudo $PWD/scripts/setup-signing.sh --grant-trust
-
-Do not run it from an agent's shell: the prompt is raised on the console, so it
-appears on your screen with no context and the agent waits behind it.
-
-MSG
-exit 2
+explain_failure
