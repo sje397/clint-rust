@@ -4,7 +4,7 @@ A multiple-entry clipboard for macOS, in Rust. This is a rewrite of
 [sje397/Clint](https://github.com/sje397/Clint) — the 2014 Qt version, ~200 lines —
 keeping its feature set and its UDP sync protocol, and adding the things a
 clipboard manager is expected to have today: a global hotkey, keyboard
-navigation, pinning, filtering, and paste-back.
+navigation, filtering, and paste-back.
 
 ## Usage
 
@@ -20,17 +20,18 @@ navigation, pinning, filtering, and paste-back.
       -h, --help          this message
       -V, --version       version
 
-It runs as a menu-bar item with no Dock tile. Quit from the panel.
+It runs as a menu-bar item with no Dock tile. Clicking the menu-bar icon opens
+settings, which is where the app is configured and quit from.
 
 ## What it does
 
 History
 - Polls the pasteboard and records each new text entry, newest first.
 - Copying text that is already in the history moves it back to the top rather
-  than adding a duplicate; a pinned entry stays pinned when it is re-copied.
+  than adding a duplicate.
 - Empty text is ignored. Entries over `max_entry_bytes` (default 1 MiB) are
   refused with a notice instead of being truncated.
-- Bounded to `max_entries` (default 100), evicting the oldest unpinned entry.
+- Bounded to `max_entries` (default 100), evicting the oldest entry.
 - Written to `history.json` atomically (temp file, fsync, rename), mode 0600.
 
 Panel
@@ -39,8 +40,18 @@ Panel
   copied, the panel closes, and it is pasted into whatever had focus. A click
   on a row does the same. Esc or Cmd+W hides it. The arrows and Enter work
   while the filter box has focus, so typing and then choosing is one motion.
-- Pinning, deleting a single entry, and clearing all unpinned entries.
-- Red button and Cmd+W mean hide, not quit.
+- Deleting a single entry (Cmd+Backspace, or the × on the row).
+- Red button and Cmd+W mean hide, not quit; quit lives in settings.
+
+Settings
+- An ordinary opaque window in the normal window level, not a panel: it is a
+  place you may leave open behind your work. The list is the opposite — a
+  launcher, in the floating level, so it is in front of whatever you were
+  doing.
+- Opacity of the panel (the list), start at login, paste-on-select, and the
+  Accessibility grant with its escape hatches.
+- Asks for Accessibility once at startup when paste-on-select is on and the
+  grant is missing, because the degradation is otherwise silent.
 
 Paste-back
 - Copies, then synthesises Cmd+V via CGEvent. Requires Accessibility permission
@@ -71,10 +82,9 @@ Sync
 | Opening | tray click | global hotkey or tray click, centred on screen |
 | Navigation | mouse only | keyboard, with type-to-filter |
 | Paste-back | copies and hides | copies, hides, pastes into the focused app |
-| Pinning | none | pin entries so eviction and Clear skip them |
 | Persistence | in-memory list, geometry only | entries on disk, 0600, atomic writes |
-| Duplicate handling | deletes matches, re-inserts at top | same, and carries the pin and hit count over |
-| Quit | right-click or double-click the tray icon | Quit in the panel; the tray icon does not quit on click |
+| Duplicate handling | deletes matches, re-inserts at top | same, and carries the hit count over |
+| Quit | right-click or double-click the tray icon | Quit in settings; the tray icon opens settings, it does not quit on click |
 | Window position | last saved geometry | centred on screen, every time |
 
 ## Sync example

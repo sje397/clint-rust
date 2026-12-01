@@ -297,25 +297,9 @@ impl Core {
         }
     }
 
-    pub fn set_pin(&mut self, idx: usize, pin: bool) -> bool {
-        let changed = self.history.set_pin(idx, pin);
-        if changed {
-            self.mark_dirty();
-        }
-        changed
-    }
-
     pub fn remove(&mut self, idx: usize) -> bool {
         let removed = self.history.remove(idx).is_some();
         if removed {
-            self.mark_dirty();
-        }
-        removed
-    }
-
-    pub fn clear_unpinned(&mut self) -> usize {
-        let removed = self.history.clear_unpinned();
-        if removed > 0 {
             self.mark_dirty();
         }
         removed
@@ -803,19 +787,6 @@ mod tests {
             assert_eq!(h.core.observe(), Observe::Unchanged);
         }
         assert_eq!(h.clip.reads(), before + 5);
-    }
-
-    #[test]
-    fn a_pin_survives_being_chosen_again() {
-        let mut h = Harness::new(10);
-        h.clip.set_externally("keep me");
-        h.core.observe();
-        h.clip.set_externally("noise");
-        h.core.observe();
-        h.core.set_pin(1, true);
-        h.core.activate(1);
-        assert_eq!(h.texts()[0], "keep me");
-        assert!(h.core.history.entries()[0].pinned);
     }
 
     #[test]

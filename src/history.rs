@@ -10,8 +10,8 @@
 //!   and "foo" are two entries;
 //! * empty strings are never stored.
 //!
-//! Two additions: pinned entries survive eviction, and a pin attached to an
-//! entry survives that entry being copied again.
+//! One addition: entries are bounded, and eviction takes the oldest — the
+//! top entry is the one just copied, and is never dropped.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -32,8 +32,6 @@ pub struct Entry {
     pub text: String,
     #[serde(default)]
     pub last_used: i64,
-    #[serde(default)]
-    pub pinned: bool,
     #[serde(default)]
     pub hits: u32,
 }
@@ -111,21 +109,19 @@ impl History {
             self.generation += 1;
             return Touch::SameAsTop;
         }
-        // Carry the pin and hit count over from the copy being displaced, so
-        // copying a pinned entry again does not silently unpin it.
-        let (pinned, hits) = self
+        // Carry the hit count over from the copy being displaced.
+        let hits = self
             .entries
             .iter()
             .find(|e| e.text == text)
-            .map(|e| (e.pinned, e.hits))
-            .unwrap_or((false, 0));
+            .map(|e| e.hits)
+            .unwrap_or(0);
         self.entries.retain(|e| e.text != text);
         self.entries.insert(
             0,
             Entry {
                 text: text.to_owned(),
                 last_used: now_secs(),
-                pinned,
                 hits: hits.saturating_add(1),
             },
         );
@@ -157,28 +153,6 @@ impl History {
         Some(removed)
     }
 
-    pub fn set_pin(&mut self, idx: usize, pin: bool) -> bool {
-        match self.entries.get_mut(idx) {
-            Some(e) => {
-                e.pinned = pin;
-                self.generation += 1;
-                self.evict();
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn clear_unpinned(&mut self) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|e| e.pinned);
-        let removed = before - self.entries.len();
-        if removed > 0 {
-            self.generation += 1;
-        }
-        removed
-    }
-
     /// Indexes of entries whose text contains `filter`, case-insensitively,
     /// in recency order. An empty filter matches everything.
     pub fn search(&self, filter: &str) -> Vec<usize> {
@@ -194,17 +168,11 @@ impl History {
             .collect()
     }
 
-    /// Drop the oldest unpinned entries until the list fits. Never removes
-    /// the top entry, and never removes a pinned one, so the list can exceed
-    /// `max` when everything is pinned.
+    /// Drop the oldest entries until the list fits. Never removes the top
+    /// entry, which is the one that was copied most recently.
     fn evict(&mut self) {
-        while self.entries.len() > self.max {
-            match self.entries.iter().rposition(|e| !e.pinned) {
-                Some(i) if i > 0 => {
-                    self.entries.remove(i);
-                }
-                _ => break,
-            }
+        while self.entries.len() > self.max && self.entries.len() > 1 {
+            self.entries.pop();
         }
     }
 
@@ -339,18 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_survives_the_entry_being_copied_again() {
-        let mut hist = h(10);
-        hist.touch("pinned");
-        hist.touch("other");
-        assert!(hist.set_pin(1, true));
-        hist.touch("pinned");
-        assert_eq!(hist.entries()[0].text, "pinned");
-        assert!(hist.entries()[0].pinned, "the pin must move with the entry");
-    }
-
-    #[test]
-    fn eviction_drops_the_oldest_unpinned_entry() {
+    fn eviction_drops_the_oldest_entry() {
         let mut hist = h(2);
         hist.touch("a");
         hist.touch("b");
@@ -362,32 +319,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["c", "b"]
         );
-    }
-
-    #[test]
-    fn eviction_never_removes_a_pinned_entry() {
-        let mut hist = h(2);
-        hist.touch("keep");
-        hist.set_pin(0, true);
-        hist.touch("b");
-        hist.touch("c");
-        hist.touch("d");
-        let texts: Vec<&str> = hist.entries().iter().map(|e| e.text.as_str()).collect();
-        assert!(
-            texts.contains(&"keep"),
-            "pinned entry was evicted: {texts:?}"
-        );
-        assert_eq!(texts.len(), 2);
-    }
-
-    #[test]
-    fn everything_pinned_means_the_list_may_exceed_the_cap() {
-        let mut hist = h(2);
-        for t in ["a", "b", "c", "d"] {
-            hist.touch(t);
-            hist.set_pin(0, true);
-        }
-        assert_eq!(hist.len(), 4);
     }
 
     #[test]
@@ -433,17 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_unpinned_keeps_pins_and_reports_the_count() {
-        let mut hist = h(10);
-        hist.touch("a");
-        hist.touch("b");
-        hist.set_pin(1, true);
-        assert_eq!(hist.clear_unpinned(), 1);
-        assert_eq!(hist.entries().len(), 1);
-        assert_eq!(hist.entries()[0].text, "a");
-    }
-
-    #[test]
     fn generation_advances_on_mutation_only() {
         let mut hist = h(10);
         let g0 = hist.generation();
@@ -461,14 +381,13 @@ mod tests {
         let mut hist = h(10);
         hist.touch("first");
         hist.touch("second\nwith newline");
-        hist.set_pin(1, true);
         hist.save(&path).unwrap();
 
         let (loaded, warnings) = History::load(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.entries()[0].text, "second\nwith newline");
-        assert!(loaded.entries()[1].pinned);
+        assert_eq!(loaded.entries()[1].text, "first");
     }
 
     #[test]

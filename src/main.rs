@@ -236,7 +236,6 @@ fn main() {
             .with_min_inner_size([320.0, 220.0])
             .with_decorations(false)
             .with_resizable(true)
-            .with_always_on_top()
             .with_visible(ui_start_visible)
             .with_taskbar(false),
         // A menu-bar app has no Dock tile and no menu bar of its own. Setting

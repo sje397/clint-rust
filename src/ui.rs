@@ -24,18 +24,13 @@ const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
 const ROW_HEIGHT: f32 = 22.0;
 const SIDE_BUTTON: f32 = 18.0;
 
-/// Row marks. Both are characters the fonts egui COMPILES IN carry, which
-/// matters more than it looks: a mark the font lacks draws nothing, and an
-/// empty control looks exactly like a missing one.
+/// Row marks. A character the fonts egui COMPILES IN carries, which matters
+/// more than it looks: a mark the font lacks draws nothing, and an empty
+/// control looks exactly like a missing one.
 ///
-/// Measured against epaint's bundled faces, not assumed. A star (U+2605) reads
-/// better for "pinned" but lives only in the emoji font, which eframe does not
-/// enable by default, so it resolves through the system-font fallback or not at
-/// all. These two are in Ubuntu-Light and Hack, so they cannot go blank.
-const PIN_SET: &str = "●";
-const PIN_UNSET: &str = "○";
 /// U+00D7, carried by both bundled faces. The heavy multiplication sign this
-/// used to use (U+2715) has the same fallback-only problem as the star.
+/// used to use (U+2715) is emoji-font only, and eframe does not enable that
+/// fallback by default.
 const CLOSE_GLYPH: &str = "×";
 
 /// How long a changed setting waits for the disk. A slider reports every frame
@@ -61,16 +56,6 @@ const PROMPT_DEMOTE: Duration = Duration::from_secs(45);
 pub enum Mode {
     List,
     Settings,
-}
-
-/// What a row's pin column shows. Pure, so the thing that regressed — a mark
-/// that is blank in both states — is testable without a window.
-fn pin_glyph(pinned: bool) -> &'static str {
-    if pinned {
-        PIN_SET
-    } else {
-        PIN_UNSET
-    }
 }
 
 /// Whether "the frontmost application" is really the other Mac.
@@ -135,7 +120,6 @@ struct Keys {
     enter: bool,
     escape: bool,
     delete: bool,
-    pin: bool,
     quit: bool,
 }
 
@@ -149,7 +133,6 @@ impl Keys {
             escape: i.consume_key(Modifiers::NONE, Key::Escape),
             delete: i.consume_key(Modifiers::COMMAND, Key::Backspace)
                 || i.consume_key(Modifiers::COMMAND, Key::Delete),
-            pin: i.consume_key(Modifiers::COMMAND, Key::P),
             quit: i.consume_key(Modifiers::COMMAND, Key::Q),
         })
     }
@@ -234,6 +217,8 @@ pub struct Ui {
     /// app to paste into.
     previous: Option<FrontApp>,
     ax_trusted: bool,
+    /// Whether this process has already asked for Accessibility at startup.
+    ax_prompted: bool,
     /// When the Accessibility grant was last re-read. macOS answers from tccd
     /// on every call, so this is only rate limiting, not a cache.
     ax_probe_at: Option<Instant>,
@@ -274,7 +259,6 @@ pub struct Ui {
 struct Row {
     index: usize,
     preview: String,
-    pinned: bool,
 }
 
 impl Ui {
@@ -320,6 +304,7 @@ impl Ui {
             scroll_to: None,
             previous: None,
             ax_trusted,
+            ax_prompted: false,
             ax_probe_at: None,
             allow_close: false,
             shown: false,
@@ -361,7 +346,6 @@ impl Ui {
                     Row {
                         index,
                         preview: preview(&entry.text),
-                        pinned: entry.pinned,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -398,6 +382,11 @@ impl Ui {
             _ => false,
         };
         self.mode = mode;
+        // Settings is a window you may leave open behind your work, so it
+        // belongs in the normal band; the list is a launcher and belongs in
+        // front. Applied before the window is made visible, so the first
+        // frame is already in the right one.
+        self.apply_window_level();
         // The list starts from an empty filter with the keyboard in it.
         // Settings is not a list, and must not take focus into a field it is
         // not showing.
@@ -487,6 +476,17 @@ impl Ui {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         macos::activate_self();
         ctx.request_repaint();
+    }
+
+    /// Which band the window sits in.
+    ///
+    /// Derived, not tracked: two writers to the window level is how the
+    /// settings window came to float over everything, including the
+    /// permission dialog that settings itself raises. See `apply_opacity` for
+    /// the same rule about alpha.
+    fn apply_window_level(&self) {
+        let floating = self.mode == Mode::List && self.level_demoted.is_none();
+        macos::set_panel_floating(floating);
     }
 
     /// The window's alpha, which depends on which of the two things it is
@@ -763,13 +763,6 @@ impl Ui {
                 self.selected = clamp_selection(self.selected, self.rows().len());
             }
         }
-        if keys.pin {
-            if let Some(row) = self.rows().get(self.selected).cloned() {
-                if let Ok(mut core) = self.core.lock() {
-                    core.set_pin(row.index, !row.pinned);
-                }
-            }
-        }
     }
 
     /// Keep `ax_trusted` saying what macOS says.
@@ -828,8 +821,8 @@ impl Ui {
             self.ax_trusted = true;
             return;
         }
-        macos::set_panel_floating(false);
         self.level_demoted = Some(Instant::now());
+        self.apply_window_level();
         macos::ax_trusted_prompt();
     }
 
@@ -841,8 +834,8 @@ impl Ui {
         if !self.ax_trusted && since.elapsed() < PROMPT_DEMOTE {
             return;
         }
-        macos::set_panel_floating(true);
         self.level_demoted = None;
+        self.apply_window_level();
     }
 
     fn poll_global_input(&mut self, ctx: &egui::Context) {
@@ -884,15 +877,7 @@ impl Ui {
         } = palette(&ctx);
 
         let mut activated: Option<usize> = None;
-        let mut pin_toggle: Option<(usize, bool)> = None;
         let mut deleted: Option<usize> = None;
-        let mut clear_requested = false;
-        let mut quit_requested = false;
-        // Permission controls are declared here and acted on after the panel
-        // closes, like the other requests above: they need `&mut self` and the
-        // panel closures hold a borrow of it.
-        let mut grant_requested = false;
-        let mut open_pane_requested = false;
 
         let rows = self.rows();
         let total = self
@@ -981,20 +966,6 @@ impl Ui {
                     if let Some(rx) = last_rx {
                         ui.label(egui::RichText::new(format!("· last from {rx}")).size(11.0));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Quit").clicked() {
-                            quit_requested = true;
-                        }
-                        if ui.small_button("Clear").clicked() {
-                            clear_requested = true;
-                        }
-                        if let Some(row) = rows.get(self.selected) {
-                            let label = if row.pinned { "Unpin" } else { "Pin" };
-                            if ui.small_button(label).clicked() {
-                                pin_toggle = Some((row.index, !row.pinned));
-                            }
-                        }
-                    });
                 });
 
                 let notice = self
@@ -1006,32 +977,17 @@ impl Ui {
                 if let Some(text) = notice {
                     ui.label(egui::RichText::new(text).size(11.0).color(warning));
                 } else if self.config.paste_on_select && !self.ax_trusted {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Auto-paste needs Accessibility permission.")
-                                .size(11.0)
-                                .color(warning),
-                        );
-                        if ui.small_button("Grant…").clicked() {
-                            // The dialog only. It owns its own "Show System
-                            // Settings" button, and opening the pane from here
-                            // as well answers a question the user has not been
-                            // asked yet — the pane then lands with no row in it,
-                            // because clint is not enrolled until the dialog
-                            // has been answered. Measured 2026-12-01: that
-                            // empty pane read as a grant that would not take.
-                            grant_requested = true;
-                        }
-                        if ui
-                            .small_button("Open Settings")
-                            .on_hover_text(
-                                "For when macOS suppresses the dialog after a past refusal",
-                            )
-                            .clicked()
-                        {
-                            open_pane_requested = true;
-                        }
-                    });
+                    // Text only. The grant lives in the settings window: this
+                    // panel is a launcher, and a permission button here invites
+                    // a click that leads somewhere else entirely.
+                    ui.label(
+                        egui::RichText::new(
+                            "Auto-paste needs Accessibility permission — grant it in Settings \
+                             (menu-bar icon).",
+                        )
+                        .size(11.0)
+                        .color(warning),
+                    );
                 } else if let Some(note) = &self.hotkey_note {
                     ui.label(egui::RichText::new(note).size(11.0).color(warning));
                 } else if let Some((text, since)) = &self.notice_shown {
@@ -1040,13 +996,6 @@ impl Ui {
                     }
                 }
             });
-
-        if grant_requested {
-            self.request_accessibility();
-        }
-        if open_pane_requested {
-            macos::open_accessibility_settings();
-        }
 
         egui::CentralPanel::default()
             .frame(
@@ -1080,28 +1029,6 @@ impl Ui {
                             let selected = position == self.selected;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                let mark = if row.pinned {
-                                    egui::RichText::new(pin_glyph(true))
-                                        .size(12.0)
-                                        .color(warning)
-                                } else {
-                                    egui::RichText::new(pin_glyph(false))
-                                        .size(12.0)
-                                        .color(ui.visuals().weak_text_color())
-                                };
-                                let pin = ui
-                                    .add_sized(
-                                        [SIDE_BUTTON, ROW_HEIGHT],
-                                        egui::Button::new(mark).frame(false),
-                                    )
-                                    .on_hover_text(if row.pinned {
-                                        "pinned · click to unpin"
-                                    } else {
-                                        "pin this entry"
-                                    });
-                                if pin.clicked() {
-                                    pin_toggle = Some((row.index, !row.pinned));
-                                }
                                 let width = ui.available_width() - SIDE_BUTTON - 2.0;
                                 let mut button = egui::Button::new(
                                     egui::RichText::new(row.preview.as_str())
@@ -1134,28 +1061,14 @@ impl Ui {
 
         self.scroll_to = None;
 
-        if let Some((index, pin)) = pin_toggle {
-            if let Ok(mut core) = self.core.lock() {
-                core.set_pin(index, pin);
-            }
-        }
         if let Some(index) = deleted {
             if let Ok(mut core) = self.core.lock() {
                 core.remove(index);
             }
             self.selected = self.selected.min(self.rows().len().saturating_sub(1));
         }
-        if clear_requested {
-            if let Ok(mut core) = self.core.lock() {
-                core.clear_unpinned();
-            }
-            self.selected = 0;
-        }
         if let Some(index) = activated {
             self.choose(&ctx, index);
-        }
-        if quit_requested {
-            self.quit(&ctx);
         }
     }
 
@@ -1266,9 +1179,28 @@ impl Ui {
                             .size(11.0)
                             .color(ui.visuals().weak_text_color()),
                         );
-                        if ui.small_button("Grant…").clicked() {
-                            ask_for_permission = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Grant…").clicked() {
+                                // The dialog only. It owns its own "Show
+                                // System Settings" button, and opening the
+                                // pane from here as well answers a question
+                                // the user has not been asked yet — the pane
+                                // then lands with no row in it, because clint
+                                // is not enrolled until the dialog has been
+                                // answered. Measured 2026-12-01: that empty
+                                // pane read as a grant that would not take.
+                                ask_for_permission = true;
+                            }
+                            if ui
+                                .small_button("Open Accessibility Settings")
+                                .on_hover_text(
+                                    "For when macOS suppresses the dialog after a past refusal",
+                                )
+                                .clicked()
+                            {
+                                macos::open_accessibility_settings();
+                            }
+                        });
                     }
                 }
 
@@ -1367,6 +1299,24 @@ impl eframe::App for Ui {
         // Keeps the loop turning while hidden, so a tray click does not have
         // to wait for an unrelated repaint.
         ctx.request_repaint_after(Duration::from_millis(80));
+
+        // Ask for Accessibility once, at startup, when it is missing. The
+        // grant cannot be made by us and it cannot be discovered by reading:
+        // until it is made, auto-paste silently degrades to copying, and the
+        // only signal is a permission the user had no reason to go looking
+        // for. Once per process — a prompt on every frame is a bug report.
+        //
+        // Gated on paste_on_select: asking for a permission the setting has
+        // turned off would be a dialog with nothing behind it. Turning the
+        // setting on is the moment the grant becomes worth having, and the
+        // settings window carries the button for it.
+        if !self.ax_prompted {
+            self.ax_prompted = true;
+            if self.config.paste_on_select && !self.ax_trusted {
+                crate::logln!("ui: startup · Accessibility not granted, asking");
+                self.request_accessibility();
+            }
+        }
 
         if std::mem::take(&mut self.start_shown) {
             let mode = if std::mem::take(&mut self.start_settings) {
@@ -1543,17 +1493,6 @@ mod tests {
             visibility_fix(false, true, true, own(true, 0.0)),
             Fix::OrderOut
         );
-    }
-
-    /// An empty mark is invisible, which is how the pin column looked: nothing
-    /// in the slot, and nothing to say the slot was a control. Distinctness is
-    /// the other half — one mark for both states is the same bug.
-    #[test]
-    fn the_pin_column_marks_both_states() {
-        assert_ne!(pin_glyph(true), pin_glyph(false));
-        for pinned in [true, false] {
-            assert!(!pin_glyph(pinned).trim().is_empty());
-        }
     }
 
     /// Seen live, not imagined: with the pointer parked on the other Mac this
